@@ -1485,3 +1485,103 @@ exclusive major modes and can never be simultaneously reachable."
           (should (equal denote-dash--narrowed-sequences '("1a"))))
       (when (buffer-live-p clone) (kill-buffer clone))
       (when (buffer-live-p source) (kill-buffer source)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Active TODO filter, columns, and dedicated view
+
+(ert-deftest denote-dash-test/todo-filter-restricts-entries ()
+  "`denote-dash--todo-filter' restricts visible entries to notes with active TODOs."
+  (let ((dir (make-temp-file "denote-dash-todo-filter-" t))
+        (denote-dash-title-source 'filename))
+    (unwind-protect
+        (let ((denote-directory (list dir))
+              (f-todo (expand-file-name "20261120T100000--open-task.org" dir))
+              (f-prog (expand-file-name "20261120T110000--in-flight.org" dir))
+              (f-done (expand-file-name "20261120T120000--finished.org" dir)))
+          (with-temp-file f-todo
+            (insert "#+title: Open Task\n* TODO Do thing\n"))
+          (with-temp-file f-prog
+            (insert "#+title: In Flight\n* INPROGRESS Working\n"))
+          (with-temp-file f-done
+            (insert "#+title: Finished\n* DONE Complete\n"))
+          (with-temp-buffer
+            (denote-dash-mode)
+            (setq-local denote-dash--current-filter nil)
+            (denote-dash-refresh)
+            (should (= 3 (length tabulated-list-entries)))
+            (denote-dash-toggle-todo-filter)
+            (should denote-dash--todo-filter)
+            (let ((files (mapcar #'car tabulated-list-entries)))
+              (should (= 2 (length files)))
+              (should (member f-todo files))
+              (should (member f-prog files))
+              (should-not (member f-done files)))
+            (setq-local denote-dash--todo-filter '("INPROGRESS"))
+            (denote-dash-refresh)
+            (should (equal (list f-prog) (mapcar #'car tabulated-list-entries)))
+            (denote-dash-toggle-todo-filter)
+            (should-not denote-dash--todo-filter)
+            (should (= 3 (length tabulated-list-entries)))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/todo-files-opens-view-by-filename ()
+  "`denote-dash-todo-files' opens `*denote-dash: active TODOs*' with filename column."
+  (let ((dir (make-temp-file "denote-dash-todo-view-" t))
+        (denote-dash-title-source 'filename)
+        buf)
+    (unwind-protect
+        (let ((denote-directory (list dir))
+              (f-b (expand-file-name "20261120T100000--beta.org" dir))
+              (f-a (expand-file-name "20261119T100000--alpha.org" dir))
+              (f-done (expand-file-name "20261118T100000--done.org" dir)))
+          (with-temp-file f-b
+            (insert "#+title: Beta\n* TODO Beta item\n"))
+          (with-temp-file f-a
+            (insert "#+title: Alpha\n* INPROGRESS Alpha item\n"))
+          (with-temp-file f-done
+            (insert "#+title: Done\n* DONE Done item\n"))
+          (cl-letf (((symbol-function 'pop-to-buffer)
+                     (lambda (b &rest _) (setq buf b) (set-buffer b))))
+            (denote-dash-todo-files))
+          (should (buffer-live-p buf))
+          (with-current-buffer buf
+            (should (equal (buffer-name) "*denote-dash: active TODOs*"))
+            (should (memq 'filename denote-dash--visible-columns))
+            (should (memq 'todo denote-dash--visible-columns))
+            (let ((files (mapcar #'car tabulated-list-entries)))
+              (should (= 2 (length files)))
+              (should (member f-a files))
+              (should (member f-b files))
+              (should-not (member f-done files)))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/todo-and-filename-columns ()
+  "Todo and filename columns are valid and render expected values."
+  (should (memq 'todo denote-dash-column-order))
+  (should (memq 'filename denote-dash-column-order))
+  (let ((dir (make-temp-file "denote-dash-cols-" t)))
+    (unwind-protect
+        (let ((file (expand-file-name "20261120T100000==1a--sample.org" dir)))
+          (with-temp-file file
+            (insert "#+title: Sample\n* TODO Item\n"))
+          (with-temp-buffer
+            (denote-dash-mode)
+            (setq-local denote-dash--visible-columns '(sequence todo filename))
+            (denote-dash--setup-columns)
+            (should (assoc "TODO" (append tabulated-list-format nil)))
+            (should (assoc "Filename" (append tabulated-list-format nil)))
+            (let ((entry (denote-dash--file-entry file)))
+              (should (equal "TODO" (aref (cadr entry) 1)))
+              (should (equal "20261120T100000==1a--sample.org" (aref (cadr entry) 2))))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/active-todo-keywords-extracts-org-sequences ()
+  "Extracts active keywords from `org-todo-keywords' when `org-not-done-keywords' is nil."
+  (require 'org)
+  (let ((org-not-done-keywords nil)
+        (org-todo-keywords '((sequence "TODO(t)" "BLOCKED(l!)" "|" "DONE(d!)"))))
+    (let ((kws (denote-dash--active-todo-keywords)))
+      (should (member "TODO" kws))
+      (should (member "BLOCKED" kws))
+      (should-not (member "DONE" kws)))))

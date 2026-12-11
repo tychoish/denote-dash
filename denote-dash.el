@@ -264,9 +264,6 @@ when using `sprite-fleet', specifies the number of worker sprites."
 (defvar-local denote-dash--narrowed-sequences nil
   "List of sequence-ID strings to narrow to, or nil to show all sequences.")
 
-(defvar-local denote-dash--keyword-toggles nil
-  "List of keyword strings toggled on for `denote-dash--current-filter'.")
-
 (defvar-local denote-dash--active-directory nil
   "Directory path restriction, or nil to show notes from all directories.")
 
@@ -676,11 +673,10 @@ in both ascending and descending order."
 ;;; Mode definition
 
 (defvar-keymap denote-dash-narrow-map
-  :doc "Keymap for sequence/keyword narrowing in `denote-dash-mode'.")
+  :doc "Keymap for sequence narrowing in `denote-dash-mode'.")
 (keymap-set denote-dash-narrow-map "s" #'denote-dash-narrow-to-sequence)
 (keymap-set denote-dash-narrow-map "t" #'denote-dash-toggle-sequence-narrow)
 (keymap-set denote-dash-narrow-map "w" #'denote-dash-widen)
-(keymap-set denote-dash-narrow-map "k" #'denote-dash-toggle-keyword)
 
 (defvar-keymap denote-dash-bookmark-map
   :doc "Keymap for bookmark/saved view commands in `denote-dash-mode'.")
@@ -1632,28 +1628,57 @@ With a prefix argument C-u when called interactively, prompts for a filter."
 
 ;;; Filter commands
 
+(defun denote-dash--keyword-counts ()
+  "Return a hash table mapping each Denote keyword to its note count."
+  (let ((counts (make-hash-table :test #'equal)))
+    (dolist (file (denote-directory-files) counts)
+      (dolist (kw (seq-uniq (denote-extract-keywords-from-path file)))
+        (setf (map-elt counts kw) (1+ (map-elt counts kw 0)))))))
+
 (defun denote-dash--all-keywords ()
   "Return a sorted, deduplicated list of all keywords across all Denote notes."
-  (thread-last
-    (denote-directory-files)
-    (seq-map #'denote-extract-keywords-from-path)
-    (apply #'append)
-    (seq-uniq)
-    (seq-sort #'string<)))
+  (seq-sort #'string< (map-keys (denote-dash--keyword-counts))))
 
-(defun denote-dash-filter (arg)
-  "Filter notes by keyword/tag selection.
-Prompts for one or more tags or tag specifications (e.g., \"+tag\", \"-tag\").
-Filters are applied left-to-right.  If the first spec starts with \"-\",
-all notes are initially included and \"-tag\" removes matches.  If the first
-spec starts with \"+\" or is bare, only notes matching \"+tag\" are added.
-With prefix ARG, prompt for raw expression."
+(defun denote-dash--tag-completion-table ()
+  "Return a completion table of tag filter candidates with note counts.
+Counts are computed once from `denote-directory-files' and exposed via
+`annotation-function' metadata for bare, `+', and `-' candidates."
+  (let* ((counts (denote-dash--keyword-counts))
+         (keywords (seq-sort #'string< (map-keys counts)))
+         (candidates (seq-mapcat (lambda (k)
+                                   (list k (concat "+" k) (concat "-" k)))
+                                 keywords))
+         (annotate
+          (lambda (cand)
+            (let ((kw (if (or (string-prefix-p "+" cand)
+                              (string-prefix-p "-" cand))
+                          (substring cand 1)
+                        cand)))
+              (when-let* ((count (map-elt counts kw)))
+                (propertize (format " (%d)" count)
+                            'face 'completions-annotations))))))
+    (lambda (str pred action)
+      (if (eq action 'metadata)
+          `(metadata (display-sort-function . identity)
+                     (annotation-function . ,annotate))
+        (complete-with-action action candidates str pred)))))
+
+(defun denote-dash-filter (&optional arg)
+  "Filter notes by multi-tag selection with `+' and `-' prefixes.
+Prompts for one or more tags or tag specs (e.g. \"+tag\", \"-tag\").
+Filters are evaluated left-to-right.  If the first spec starts with
+\"-\", all notes are initially included and \"-tag\" removes matches.
+If the first spec starts with \"+\" or is bare, only matching notes are
+added.  Empty input clears the filter.
+With prefix ARG, prompt for a raw filter expression instead."
   (interactive "P")
   (if arg
       (call-interactively #'denote-dash-filter-expression)
-    (let* ((all-kws (denote-dash--all-keywords))
-           (candidates (apply #'append (mapcar (lambda (k) (list k (concat "+" k) (concat "-" k))) all-kws)))
-           (selected (completing-read-multiple "Filter tags (+tag, -tag): " candidates)))
+    (let* ((selected (seq-remove #'string-empty-p
+                                 (seq-map #'string-trim
+                                          (completing-read-multiple
+                                           "Filter tags (+tag, -tag): "
+                                           (denote-dash--tag-completion-table))))))
       (setq denote-dash--current-filter
             (cond
              ((null selected) nil)
@@ -1694,26 +1719,6 @@ With prefix ARG, prompt for raw expression."
                                   nil t))
          (expr (cdr (assoc chosen denote-dash-filter-shortcuts))))
     (setq denote-dash--current-filter expr)
-    (denote-dash-refresh)))
-
-(defun denote-dash-toggle-keyword ()
-  "Toggle one keyword in `denote-dash--keyword-toggles' using a single ACR pick.
-Without a prefix argument the toggled keywords are OR'd together; with a
-prefix argument they are AND'd."
-  (interactive)
-  (let* ((keyword (annotated-completing-read
-                   (seq-map (lambda (k) (cons k nil)) (denote-dash--all-keywords))
-                   :prompt "Toggle keyword: " :require-match t))
-         (toggles (if (member keyword denote-dash--keyword-toggles)
-                      (remove keyword denote-dash--keyword-toggles)
-                    (cons keyword denote-dash--keyword-toggles))))
-    (setq denote-dash--keyword-toggles toggles)
-    (setq denote-dash--current-filter
-          (cond
-           ((null toggles) nil)
-           ((= (length toggles) 1) (car toggles))
-           (current-prefix-arg `(and ,@toggles))
-           (t `(or ,@toggles))))
     (denote-dash-refresh)))
 
 (defun denote-dash-filter-grep (regexp)
@@ -1786,12 +1791,11 @@ With prefix ARG, prompt for specific TODO keywords to match."
 ;;; Unified filter menu
 
 (defconst denote-dash-filter-menu-actions
-  '(("sequence: toggle one"      denote-dash-toggle-sequence-narrow "add/remove one sequence prefix from the narrow set")
-    ("sequence: narrow (multi)"  denote-dash-narrow-to-sequence      "replace the narrow set, picking several at once")
-    ("sequence: widen (clear)"   denote-dash-widen                   "clear sequence narrowing")
-    ("tags: toggle one"          denote-dash-toggle-keyword          "add/remove one keyword from the filter")
-    ("tags: filter (multi)"      denote-dash-filter                  "replace the keyword filter, picking several at once")
+  '(("tags: filter (multi)"      denote-dash-filter                  "filter by tags (+tag, -tag), picking several at once")
     ("tags: clear"               denote-dash-clear-filter            "clear the keyword filter")
+    ("sequence: narrow (multi)"  denote-dash-narrow-to-sequence      "replace the narrow set, picking several at once")
+    ("sequence: toggle one"      denote-dash-toggle-sequence-narrow "add/remove one sequence prefix from the narrow set")
+    ("sequence: widen (clear)"   denote-dash-widen                   "clear sequence narrowing")
     ("expression: raw filter"    denote-dash-filter-expression       "set the filter from a Lisp (and/or/not ...) expression")
     ("expression: shortcut"      denote-dash-filter-shortcut         "apply a named preset from `denote-dash-filter-shortcuts'")
     ("content: grep"             denote-dash-filter-grep             "restrict to notes whose content matches a regexp")
@@ -1799,10 +1803,10 @@ With prefix ARG, prompt for specific TODO keywords to match."
     ("todo: toggle active TODOs" denote-dash-toggle-todo-filter      "restrict to notes with active TODO headings")
     ("directory: cycle"          denote-dash-cycle-directory         "cycle through configured Denote directories"))
   "Actions for `denote-dash-filter-menu', as (NAME FN DESCRIPTION).
-Grouped by independent filter dimension — sequence prefix, tags/keywords,
-raw expression, content (grep), and directory — since each combines with
-the others via AND in `denote-dash--file-visible-p' rather than replacing
-it; picking one dimension here never resets another.")
+Grouped by independent filter dimension — tags/keywords, sequence
+prefix, raw expression, content (grep), and directory — since each
+combines with the others via AND in `denote-dash--file-visible-p' rather
+than replacing it; picking one dimension here never resets another.")
 
 (defun denote-dash-filter-menu ()
   "Pick and run one filter/narrow action, grouped by dimension.
@@ -1919,7 +1923,6 @@ this only adds a discoverable `/' in front of them."
     (setq-local denote-dash--column-widths (copy-sequence (denote-dash-view-column-widths view))))
   (setq-local denote-dash--todo-filter
               (ignore-errors (copy-sequence (denote-dash-view-todo-filter view))))
-  (setq-local denote-dash--keyword-toggles nil)
   (setq-local denote-dash--last-bookmark-name (denote-dash-view-name view))
   (denote-dash-refresh))
 
@@ -2011,7 +2014,7 @@ The clone is not saved as a bookmark.  It can be saved separately with
   (when (or (null name) (string-blank-p name))
     (user-error "View name cannot be empty"))
   (let* ((variables '(denote-dash--current-filter denote-dash--narrowed-sequences
-                      denote-dash--keyword-toggles denote-dash--active-directory
+                      denote-dash--active-directory
                       denote-dash--grep-filter denote-dash--todo-filter
                       denote-dash--show-non-sequence
                       denote-dash--visible-columns denote-dash--column-widths
@@ -2660,7 +2663,7 @@ place afterward via `revert-buffer'."
 ;;   l* = link (ll, lp)
 ;;   e* = explore (er, em, ek, et, ed)
 ;;   o* = org commands (ox, or, ol, ob, od, op, of)
-;;   w* = narrow (ws, wt, ww, wk)
+;;   w* = narrow (ws, wt, ww, wg)
 ;;   n, j, id = bare single-key create commands
 
 (defun denote-dash--denote-review-available-p ()
@@ -2824,12 +2827,13 @@ When FORCE is non-nil, re-initialize even if already initialized."
    ["Dash" :if-derived denote-dash-mode
     ("c" "toggle columns…"     denote-dash-column-transient)
     ("fm" "filter menu"        denote-dash-filter-menu)
+    ("fk" "filter tags (+/-)"  denote-dash-filter)
+    ("f-" "clear filter"       denote-dash-clear-filter)
     ("ft" "toggle TODO filter" denote-dash-toggle-todo-filter)
     ("fc" "clear grep filter"  denote-dash-clear-grep-filter)
     ("ws" "narrow to seq(s)"   denote-dash-narrow-to-sequence)
     ("wt" "toggle seq"         denote-dash-toggle-sequence-narrow)
     ("ww" "widen"              denote-dash-widen)
-    ("wk" "toggle keyword"     denote-dash-toggle-keyword)
     ("wg" "grep filter"        denote-dash-filter-grep)]
    ["Hierarchy" :if-derived denote-sequence-hierarchy-mode
     ("ha" "actions menu"       denote-dash-hierarchy-actions-menu)

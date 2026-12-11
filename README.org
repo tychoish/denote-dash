@@ -69,8 +69,10 @@ dispatch menu that dynamically integrates with [[https://github.com/tychoish/den
 | =denote-dash=                               |              | Open or focus the Denote dashboard buffer                |
 | =denote-dash-dispatch=                      | ~?~          | Open the unified Denote dispatch menu                    |
 | =denote-dash-refresh=                       | ~g~          | Refresh dashboard contents                               |
+| =denote-dash-filter=                        | ~f~          | Filter notes by multi-tag selection (~+tag~, ~-tag~)     |
+| =denote-dash-filter-menu=                   | ~/~          | Pick a filter or narrow command                          |
 | =denote-dash-filter-expression=             | ~e~          | Prompt for a boolean filter expression                   |
-| =denote-dash-clear-filter=                  | ~C-f~        | Clear active filter                                      |
+| =denote-dash-clear-filter=                  | ~-~          | Clear active filter                                      |
 | =denote-dash-column-transient=              | ~c~          | Toggle columns and column display options                |
 | =denote-dash-cycle-fold=                    | ~TAB~        | Toggle folding of sequence children at point             |
 | =denote-dash-global-cycle=                  | ~S-TAB~      | Cycle sequence folding depth globally                    |

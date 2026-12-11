@@ -1742,7 +1742,7 @@ exclusive major modes and can never be simultaneously reachable."
       (delete-directory dir t))))
 
 (ert-deftest denote-dash-test/narrow-sequence-uses-annotated-table ()
-  "Sequence narrowing and series prompts pass annotated completion tables."
+  "Use CRM for multiple sequences and ACR for single sequence prompts."
   (let ((dir (make-temp-file "denote-dash-narrow-ann-" t))
         (denote-dash-title-source 'filename))
     (unwind-protect
@@ -1751,7 +1751,7 @@ exclusive major modes and can never be simultaneously reachable."
               (f2 (denote-dash-test--make-seq-note dir "20260101T100100" "7a5m" "Macros"))
               (f3 (denote-dash-test--make-seq-note dir "20260101T100200" "8b" "Other Series"))
               captured-table
-              captured-default)
+              captured-options)
           (with-temp-buffer
             (denote-dash-mode)
             ;; Narrow multi via completing-read-multiple
@@ -1766,34 +1766,38 @@ exclusive major modes and can never be simultaneously reachable."
               (should (string-match-p "Emacs Lisp Hacking" (funcall ann "7a"))))
             (should (equal '("7a") denote-dash--narrowed-sequences))
             (should (equal (list f1 f2) (mapcar #'car tabulated-list-entries)))
-            ;; Toggle sequence via completing-read
             (setq captured-table nil)
-            (cl-letf (((symbol-function 'completing-read)
-                       (lambda (_prompt table &rest _)
+            (cl-letf (((symbol-function 'annotated-completing-read)
+                       (lambda (table &rest options)
                          (setq captured-table table)
+                         (setq captured-options options)
                          "8b")))
               (denote-dash-toggle-sequence-narrow))
-            (let ((ann (alist-get 'annotation-function
-                                  (completion-metadata "" captured-table nil))))
-              (should (functionp ann))
-              (should (string-match-p "Other Series" (funcall ann "8b"))))
+            (should (equal "Other Series" (cdr (assoc "8b" captured-table))))
+            (should (equal "Toggle sequence: " (plist-get captured-options :prompt)))
+            (should (plist-get captured-options :require-match))
             (should (equal '("8b" "7a") denote-dash--narrowed-sequences))
             (should (equal (list f1 f2 f3) (mapcar #'car tabulated-list-entries)))
-            ;; Toggle off 8b
-            (cl-letf (((symbol-function 'completing-read)
+            (cl-letf (((symbol-function 'annotated-completing-read)
                        (lambda (&rest _) "8b")))
               (denote-dash-toggle-sequence-narrow))
             (should (equal '("7a") denote-dash--narrowed-sequences))
-            ;; Series prompt also uses annotated completion table
+            (cl-letf (((symbol-function 'annotated-completing-read)
+                       (lambda (&rest _) "")))
+              (denote-dash-toggle-sequence-narrow))
+            (should (equal '("7a") denote-dash--narrowed-sequences))
             (goto-char (point-min))
             (setq captured-table nil)
-            (cl-letf (((symbol-function 'completing-read)
-                       (lambda (_prompt table _pred _req _init _hist def &rest _)
-                         (setq captured-table table
-                               captured-default def)
-                         (or def "7a"))))
+            (cl-letf (((symbol-function 'annotated-completing-read)
+                       (lambda (table &rest options)
+                         (setq captured-table table)
+                         (setq captured-options options)
+                         (plist-get options :default))))
               (should (equal "7a" (denote-dash--series-prompt))))
-            (should (equal "7a" captured-default))
-            (should (alist-get 'annotation-function
-                               (completion-metadata "" captured-table nil)))))
+            (should (equal "7a" (plist-get captured-options :default)))
+            (should (equal "Series (default 7a): "
+                           (plist-get captured-options :prompt)))
+            (should (plist-get captured-options :require-match))
+            (should (equal "Emacs Lisp Hacking"
+                           (cdr (assoc "7a" captured-table))))))
       (delete-directory dir t))))

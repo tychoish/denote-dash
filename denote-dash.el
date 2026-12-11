@@ -1101,47 +1101,57 @@ series they show; everything else is the plain \"*denote-dash*\"."
   (when-let* ((file (denote-dash--file-at-point)))
     (denote-retrieve-filename-signature file)))
 
+(defun denote-dash--sequence-candidates ()
+  "Return an alist of sequence IDs and their note titles.
+Read signatures and titles once from `denote-directory-files'.
+Sequences without a backing note have nil titles."
+  (let ((titles (make-hash-table :test #'equal)))
+    (seq-do
+     (lambda (file)
+       (when-let* ((seq (denote-retrieve-filename-signature file))
+                   ((not (string-empty-p seq)))
+                   ((not (map-elt titles seq)))
+                   (title (or (ignore-errors
+                                (denote-retrieve-title-or-filename
+                                 file (denote-filetype-heuristics file)))
+                              (denote-retrieve-filename-title file)))
+                   ((not (string-blank-p title))))
+         (setf (map-elt titles seq) title)))
+     (denote-directory-files))
+    (thread-last (denote-sequence-get-all-sequences)
+                 (seq-uniq)
+                 (seq-map (lambda (seq) (cons seq (map-elt titles seq)))))))
+
 (defun denote-dash--sequence-completion-table ()
   "Return a completion table of sequences annotated with note titles.
-Reads sequence signatures and note titles once from
-`denote-directory-files' via `denote-retrieve-filename-signature' and
-`denote-retrieve-title-or-filename', exposing an `annotation-function'
-in completion metadata."
-  (let ((titles (make-hash-table :test #'equal)))
-    (dolist (file (denote-directory-files))
-      (when-let* ((seq (denote-retrieve-filename-signature file))
-                  ((not (string-empty-p seq)))
-                  ((not (map-elt titles seq)))
-                  (title (or (ignore-errors
-                               (denote-retrieve-title-or-filename
-                                file (denote-filetype-heuristics file)))
-                             (denote-retrieve-filename-title file)))
-                  ((not (string-blank-p title))))
-        (setf (map-elt titles seq) title)))
-    (let* ((seqs (seq-uniq (denote-sequence-get-all-sequences)))
-           (max-len (seq-reduce #'max (seq-map #'string-width seqs) 0))
-           (annotate
-            (lambda (seq)
-              (when-let* ((title (map-elt titles seq)))
-                (let ((pad (make-string
-                            (max 2 (+ 2 (- max-len (string-width seq))))
-                            ?\s)))
-                  (propertize (concat pad title)
-                              'face 'completions-annotations))))))
-      (lambda (str pred action)
-        (if (eq action 'metadata)
-            `(metadata (annotation-function . ,annotate))
-          (complete-with-action action seqs str pred))))))
+Use `denote-dash--sequence-candidates' for the shared sequence/title data,
+exposing an `annotation-function' in completion metadata."
+  (let* ((candidates (denote-dash--sequence-candidates))
+         (seqs (map-keys candidates))
+         (max-len (seq-reduce #'max (seq-map #'string-width seqs) 0))
+         (annotate
+          (lambda (seq)
+            (when-let* ((title (map-elt candidates seq)))
+              (let ((pad (make-string
+                          (max 2 (+ 2 (- max-len (string-width seq))))
+                          ?\s)))
+                (propertize (concat pad title)
+                            'face 'completions-annotations))))))
+    (lambda (str pred action)
+      (if (eq action 'metadata)
+          `(metadata (annotation-function . ,annotate))
+        (complete-with-action action seqs str pred)))))
 
 (defun denote-dash--series-prompt ()
   "Read a sequence id, annotated with note titles; default to the one at point."
   (let ((default (denote-dash--series-default)))
-    (completing-read
-     (if default
-         (format "Series (default %s): " default)
-       "Series: ")
-     (denote-dash--sequence-completion-table)
-     nil t nil nil default)))
+    (annotated-completing-read
+     (denote-dash--sequence-candidates)
+     :prompt (if default
+                 (format "Series (default %s): " default)
+               "Series: ")
+     :default default
+     :require-match t)))
 
 ;;;###autoload
 (defun denote-dash-open-series (seq)
@@ -1801,10 +1811,10 @@ With prefix ARG, prompt for specific TODO keywords to match."
 (defun denote-dash-toggle-sequence-narrow ()
   "Toggle a single sequence in or out of the current narrow set."
   (interactive)
-  (let ((seq-id (completing-read
-                 "Toggle sequence: "
-                 (denote-dash--sequence-completion-table)
-                 nil t)))
+  (let ((seq-id (annotated-completing-read
+                 (denote-dash--sequence-candidates)
+                 :prompt "Toggle sequence: "
+                 :require-match t)))
     (when (and seq-id (not (string-empty-p seq-id)))
       (setq denote-dash--narrowed-sequences
             (if (member seq-id denote-dash--narrowed-sequences)

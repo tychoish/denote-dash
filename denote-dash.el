@@ -1101,20 +1101,47 @@ series they show; everything else is the plain \"*denote-dash*\"."
   (when-let* ((file (denote-dash--file-at-point)))
     (denote-retrieve-filename-signature file)))
 
+(defun denote-dash--sequence-completion-table ()
+  "Return a completion table of sequences annotated with note titles.
+Reads sequence signatures and note titles once from
+`denote-directory-files' via `denote-retrieve-filename-signature' and
+`denote-retrieve-title-or-filename', exposing an `annotation-function'
+in completion metadata."
+  (let ((titles (make-hash-table :test #'equal)))
+    (dolist (file (denote-directory-files))
+      (when-let* ((seq (denote-retrieve-filename-signature file))
+                  ((not (string-empty-p seq)))
+                  ((not (map-elt titles seq)))
+                  (title (or (ignore-errors
+                               (denote-retrieve-title-or-filename
+                                file (denote-filetype-heuristics file)))
+                             (denote-retrieve-filename-title file)))
+                  ((not (string-blank-p title))))
+        (setf (map-elt titles seq) title)))
+    (let* ((seqs (seq-uniq (denote-sequence-get-all-sequences)))
+           (max-len (seq-reduce #'max (seq-map #'string-width seqs) 0))
+           (annotate
+            (lambda (seq)
+              (when-let* ((title (map-elt titles seq)))
+                (let ((pad (make-string
+                            (max 2 (+ 2 (- max-len (string-width seq))))
+                            ?\s)))
+                  (propertize (concat pad title)
+                              'face 'completions-annotations))))))
+      (lambda (str pred action)
+        (if (eq action 'metadata)
+            `(metadata (annotation-function . ,annotate))
+          (complete-with-action action seqs str pred))))))
+
 (defun denote-dash--series-prompt ()
   "Read a sequence id, annotated with note titles; default to the one at point."
   (let ((default (denote-dash--series-default)))
-    (annotated-completing-read
-     (seq-map (lambda (seq)
-                (cons seq (when-let* ((file (denote-sequence-get-path seq)))
-                            (denote-retrieve-title-or-filename
-                             file (denote-filetype-heuristics file)))))
-              (denote-sequence-get-all-sequences))
-     :prompt (if default
-                 (format "Series (default %s): " default)
-               "Series: ")
-     :default default
-     :require-match t)))
+    (completing-read
+     (if default
+         (format "Series (default %s): " default)
+       "Series: ")
+     (denote-dash--sequence-completion-table)
+     nil t nil nil default)))
 
 ;;;###autoload
 (defun denote-dash-open-series (seq)
@@ -1766,21 +1793,24 @@ With prefix ARG, prompt for specific TODO keywords to match."
   "Narrow the displayed notes to one or more sequences, selected all at once."
   (interactive)
   (let ((selected (completing-read-multiple
-                   "Narrow to sequences: " (denote-sequence-get-all-sequences))))
+                   "Narrow to sequences: "
+                   (denote-dash--sequence-completion-table))))
     (setq denote-dash--narrowed-sequences selected)
     (denote-dash-refresh)))
 
 (defun denote-dash-toggle-sequence-narrow ()
   "Toggle a single sequence in or out of the current narrow set."
   (interactive)
-  (let* ((seq-id (annotated-completing-read
-                  (seq-map (lambda (s) (cons s nil)) (denote-sequence-get-all-sequences))
-                  :prompt "Toggle sequence: " :require-match t)))
-    (setq denote-dash--narrowed-sequences
-          (if (member seq-id denote-dash--narrowed-sequences)
-              (remove seq-id denote-dash--narrowed-sequences)
-            (cons seq-id denote-dash--narrowed-sequences)))
-    (denote-dash-refresh)))
+  (let ((seq-id (completing-read
+                 "Toggle sequence: "
+                 (denote-dash--sequence-completion-table)
+                 nil t)))
+    (when (and seq-id (not (string-empty-p seq-id)))
+      (setq denote-dash--narrowed-sequences
+            (if (member seq-id denote-dash--narrowed-sequences)
+                (remove seq-id denote-dash--narrowed-sequences)
+              (cons seq-id denote-dash--narrowed-sequences)))
+      (denote-dash-refresh))))
 
 (defun denote-dash-widen ()
   "Clear sequence narrowing and show notes from all sequences."

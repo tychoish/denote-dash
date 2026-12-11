@@ -1708,3 +1708,92 @@ exclusive major modes and can never be simultaneously reachable."
   (let ((fk (transient-get-suffix 'denote-dash-dispatch "fk")))
     (should fk)
     (should (equal fk (transient-get-suffix 'denote-dash-dispatch 'denote-dash-filter)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Sequence completion annotations for narrowing and series prompts
+
+(ert-deftest denote-dash-test/sequence-completion-table-annotations ()
+  "Sequence completion table annotates known IDs and skips missing files."
+  (let ((dir (make-temp-file "denote-dash-seq-meta-" t)))
+    (unwind-protect
+        (let ((denote-directory (list dir)))
+          (denote-dash-test--make-seq-note dir "20260101T100000" "7a" "Emacs Lisp Hacking")
+          (with-temp-file (expand-file-name "20260101T100200--plain.org" dir)
+            (insert "#+title: Plain\n#+identifier: 20260101T100200\n"))
+          ;; Single sequence: exact two-space padding
+          (let* ((table (denote-dash--sequence-completion-table))
+                 (meta (completion-metadata "" table nil))
+                 (annotate (alist-get 'annotation-function meta)))
+            (should (functionp annotate))
+            (should (equal '("7a") (all-completions "" table nil)))
+            (should (equal "  Emacs Lisp Hacking" (funcall annotate "7a")))
+            (should-not (funcall annotate "9z")))
+          ;; Multiple widths + sequence without a backing file
+          (denote-dash-test--make-seq-note dir "20260101T100100" "7a5m" "Macros")
+          (cl-letf (((symbol-function 'denote-sequence-get-all-sequences)
+                     (lambda () '("7a" "7a5m" "9z"))))
+            (let* ((table (denote-dash--sequence-completion-table))
+                   (meta (completion-metadata "" table nil))
+                   (annotate (alist-get 'annotation-function meta)))
+              (should (equal '("7a" "7a5m" "9z") (all-completions "" table nil)))
+              (should (equal "    Emacs Lisp Hacking" (funcall annotate "7a")))
+              (should (equal "  Macros" (funcall annotate "7a5m")))
+              (should-not (funcall annotate "9z")))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/narrow-sequence-uses-annotated-table ()
+  "Sequence narrowing and series prompts pass annotated completion tables."
+  (let ((dir (make-temp-file "denote-dash-narrow-ann-" t))
+        (denote-dash-title-source 'filename))
+    (unwind-protect
+        (let ((denote-directory (list dir))
+              (f1 (denote-dash-test--make-seq-note dir "20260101T100000" "7a" "Emacs Lisp Hacking"))
+              (f2 (denote-dash-test--make-seq-note dir "20260101T100100" "7a5m" "Macros"))
+              (f3 (denote-dash-test--make-seq-note dir "20260101T100200" "8b" "Other Series"))
+              captured-table
+              captured-default)
+          (with-temp-buffer
+            (denote-dash-mode)
+            ;; Narrow multi via completing-read-multiple
+            (cl-letf (((symbol-function 'completing-read-multiple)
+                       (lambda (_prompt table &rest _)
+                         (setq captured-table table)
+                         '("7a"))))
+              (denote-dash-narrow-to-sequence))
+            (let ((ann (alist-get 'annotation-function
+                                  (completion-metadata "" captured-table nil))))
+              (should (functionp ann))
+              (should (string-match-p "Emacs Lisp Hacking" (funcall ann "7a"))))
+            (should (equal '("7a") denote-dash--narrowed-sequences))
+            (should (equal (list f1 f2) (mapcar #'car tabulated-list-entries)))
+            ;; Toggle sequence via completing-read
+            (setq captured-table nil)
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (_prompt table &rest _)
+                         (setq captured-table table)
+                         "8b")))
+              (denote-dash-toggle-sequence-narrow))
+            (let ((ann (alist-get 'annotation-function
+                                  (completion-metadata "" captured-table nil))))
+              (should (functionp ann))
+              (should (string-match-p "Other Series" (funcall ann "8b"))))
+            (should (equal '("8b" "7a") denote-dash--narrowed-sequences))
+            (should (equal (list f1 f2 f3) (mapcar #'car tabulated-list-entries)))
+            ;; Toggle off 8b
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (&rest _) "8b")))
+              (denote-dash-toggle-sequence-narrow))
+            (should (equal '("7a") denote-dash--narrowed-sequences))
+            ;; Series prompt also uses annotated completion table
+            (goto-char (point-min))
+            (setq captured-table nil)
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (_prompt table _pred _req _init _hist def &rest _)
+                         (setq captured-table table
+                               captured-default def)
+                         (or def "7a"))))
+              (should (equal "7a" (denote-dash--series-prompt))))
+            (should (equal "7a" captured-default))
+            (should (alist-get 'annotation-function
+                               (completion-metadata "" captured-table nil)))))
+      (delete-directory dir t))))

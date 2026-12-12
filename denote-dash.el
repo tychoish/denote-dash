@@ -596,8 +596,7 @@ state against FILE and ALL-SEQ-IDS."
     ('reviewdate  (or (if dashux-mode
                          (plist-get (denote-dash--view-metadata file) :reviewdate)
                        (denote-review-check-date-of-file
-                       file (denote-review-search-regexp-for-filetype))
-                       )
+                        file (denote-review-search-regexp-for-filetype)))
                       ""))
     (_            "")))
 

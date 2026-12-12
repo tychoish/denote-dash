@@ -1325,8 +1325,11 @@ exclusive major modes and can never be simultaneously reachable."
                 (should (equal '("1") denote-dash--narrowed-sequences))
                 (should (= 2 (length tabulated-list-entries)))
                 (denote-dash-widen)
-                (should (equal "*denote-dash*" (buffer-name))))
-            (kill-buffer (get-buffer "*denote-dash*"))))
+                (should (string-search "~+seq:1" (buffer-name)))
+                (dashux-reset-to-base)
+                (should (equal '("1") denote-dash--narrowed-sequences)))
+            (when-let* ((buffer (get-buffer "*denote-dash: 1 Alpha*")))
+              (kill-buffer buffer))))
       (delete-directory dir t))))
 
 (ert-deftest denote-dash-test/open-series-rejects-non-sequence ()
@@ -1470,6 +1473,7 @@ exclusive major modes and can never be simultaneously reachable."
     (unwind-protect
         (with-current-buffer source
           (denote-dash-mode)
+          (dashux-mode -1)
           (setq-local denote-dash--current-filter '(and "alpha" "beta"))
           (setq-local denote-dash--narrowed-sequences '("1a"))
           (cl-letf (((symbol-function 'denote-dash-refresh) #'ignore)
@@ -1655,6 +1659,7 @@ exclusive major modes and can never be simultaneously reachable."
           (with-temp-file f3 (insert "#+title: Other\n"))
           (with-temp-buffer
             (denote-dash-mode)
+            (dashux-mode -1)
             ;; Multi +/- selection: +project then -draft
             (cl-letf (((symbol-function 'completing-read-multiple)
                        (lambda (_prompt table &rest _)

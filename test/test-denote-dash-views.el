@@ -1,0 +1,129 @@
+;;; test-denote-dash-views.el --- Cached note and hierarchy views -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Fixture notes exercise the real view protocol and outline rendering.
+
+;;; Code:
+
+(require 'ert)
+(require 'denote-dash)
+(require 'denote-tree)
+
+(defmacro denote-dash-views--fixture (&rest body)
+  "Run BODY with a parent, matching child, and unrelated note."
+  (declare (indent 0) (debug t))
+  `(let* ((directory (make-temp-file "dashux-notes-" t))
+          (denote-directory directory)
+          (denote-dash-default-filter nil)
+          (denote-dash-hierarchy-excluded-tags nil)
+          (dashux-saved-views nil)
+          (parent (expand-file-name "20260101T100000==1--parent__context.org" directory))
+          (child (expand-file-name "20260101T100100==1a--child__agent_plan.org" directory))
+          (other (expand-file-name "20260101T100200==2--other__agent.org" directory)))
+     (unwind-protect
+         (progn
+           (with-temp-file parent (insert "#+title: Parent\n"))
+           (with-temp-file child (insert "#+title: Child\n* TODO Implement\n"))
+           (with-temp-file other (insert "#+title: Other\n"))
+           ,@body)
+       (delete-directory directory t))))
+
+(ert-deftest denote-dash-views-cached-filtering-and-independent-clones ()
+  (denote-dash-views--fixture
+    (with-temp-buffer
+      (denote-dash-mode)
+      (denote-dash-refresh)
+      (should (= 3 (length tabulated-list-entries)))
+      (dashux-add-clause '(tag + "agent"))
+      (dashux-add-clause '(tag + "plan"))
+      (should (equal (list child) (seq-map #'car tabulated-list-entries)))
+      (should-error (dashux-add-clause '(grep + "missing")) :type 'user-error)
+      (dashux-save "plans")
+      (let ((original-insert (symbol-function 'insert-file-contents))
+            (original-files (symbol-function 'denote-directory-files))
+            (source (current-buffer))
+            clone)
+        (unwind-protect
+            (progn
+              (fset 'insert-file-contents (lambda (&rest _) (error "Unexpected file read")))
+              (fset 'denote-directory-files (lambda (&rest _) (error "Unexpected directory scan")))
+              (setq clone (save-window-excursion (dashux-clone)))
+              (with-current-buffer clone
+                (should (equal "plans" (dashux-state-name dashux--base)))
+                (should-not (eq denote-dash--entry-cache
+                                (buffer-local-value 'denote-dash--entry-cache source)))
+                (dashux-add-clause '(todo + "TODO"))
+                (dashux-reset-to-base)
+                (should (equal (list child) (seq-map #'car tabulated-list-entries)))))
+          (fset 'insert-file-contents original-insert)
+          (fset 'denote-directory-files original-files)
+          (when (buffer-live-p clone) (kill-buffer clone)))))))
+
+(ert-deftest denote-dash-views-metadata-refresh-and-migration ()
+  (denote-dash-views--fixture
+    (with-temp-buffer
+      (denote-dash-mode)
+      (denote-dash-refresh)
+      (should (equal "Child" (plist-get (denote-dash--view-metadata child) :title)))
+      (with-temp-file child (insert "#+title: Changed title\n* WAIT Waiting\n"))
+      (set-file-times child (time-add (current-time) 2))
+      (denote-dash-refresh)
+      (should (equal "Changed title" (plist-get (denote-dash--view-metadata child) :title)))
+      (let ((denote-dash-saved-views
+             (list (make-denote-dash-view :name "legacy" :filter '(or "agent" "context")
+                                          :show-non-sequence t :visible-columns '(title)))))
+        (denote-dash--migrate-views)
+        (denote-dash--migrate-views)
+        (should (= 1 (length dashux-saved-views)))
+        (should (equal '(or "agent" "context")
+                       (plist-get (dashux-state-extra (dashux-record-state (car dashux-saved-views)))
+                                  :legacy-filter-expr)))))))
+
+(ert-deftest denote-dash-views-hierarchy-keeps-context-and-outline-state ()
+  (denote-dash-views--fixture
+    (let (buffer clone)
+      (unwind-protect
+          (progn
+            (save-window-excursion (denote-sequence-view-hierarchy))
+            (setq buffer (get-buffer "*denote-hierarchy: all*"))
+            (with-current-buffer buffer
+              (should dashux-mode)
+              (dashux-add-clause '(tag + "plan"))
+              (should (equal (list child) denote-dash--hierarchy-direct-files))
+              (should (equal (list parent) denote-dash--hierarchy-context-files))
+              (should-not (denote-dash--hierarchy-file-position other))
+              (goto-char (denote-dash--hierarchy-file-position parent))
+              (should (memq 'shadow (ensure-list (get-text-property (point) 'face))))
+              (outline-hide-subtree)
+              (goto-char (denote-dash--hierarchy-file-position child))
+              (narrow-to-region (point) (point-max))
+              (setq clone (save-window-excursion (denote-tree-hierarchy-clone)))
+              (with-current-buffer clone
+                (should (buffer-narrowed-p))
+                (should (equal dashux--base dashux--current))
+                (should (seq-some (lambda (overlay) (eq 'outline (overlay-get overlay 'invisible)))
+                                  (overlays-in (point-min) (point-max))))
+                (denote-tree--hierarchy-revert nil nil)
+                (should (buffer-narrowed-p))
+                (should (equal (list child) denote-dash--hierarchy-direct-files)))))
+        (when (buffer-live-p clone) (kill-buffer clone))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest denote-dash-views-directory-includes-descendants-and-clears ()
+  (denote-dash-views--fixture
+    (let* ((nested (expand-file-name "nested" directory))
+           (moved (expand-file-name (file-name-nondirectory child) nested)))
+      (make-directory nested)
+      (rename-file child moved)
+      (with-temp-buffer
+        (denote-dash-mode)
+        (denote-dash-refresh)
+        (dashux-add-clause (list 'dir '+ directory))
+        (dashux-add-clause '(seq + "1"))
+        (should (member moved (seq-map #'car tabulated-list-entries)))
+        (dashux-clear-all)
+        (should-not (dashux-state-clauses dashux--current))
+        (should (= 3 (length tabulated-list-entries)))))))
+
+(provide 'test-denote-dash-views)
+;;; test-denote-dash-views.el ends here

@@ -16,6 +16,26 @@ tree folding, frontmatter-aware metadata editing, and a comprehensive Transient
 dispatch menu that dynamically integrates with [[https://github.com/tychoish/denote-tree][denote-tree]], [[https://github.com/tychoish/denote-convert][denote-convert]],
 =denote-review=, and =denote-explore=.
 
+* Shared Dashboard Views
+:PROPERTIES:
+:CUSTOM_ID: shared-dashboard-views
+:END:
+
+Requires =dashux= 0.1.  Press =/= for grouped, live-count-annotated
+=+attribute:value= and =-attribute:value= filters.  Clauses compose without
+clearing unrelated filters; a non-empty view cannot be filtered to zero rows.
+Multi-valued positive attributes use AND; single-valued positives use OR.
+
+The =v= prefix provides =s= save, =j= load here, =o= open saved, =c= clone,
+=b= switch buffer, =d= delete, =r= rename, =-= remove a clause, and =w= scope.
+Press =-= to restore the saved/loaded/cloned base, or =C-u -= / =v 0= to
+clear clauses while retaining scope.  Buffer names follow the active view.
+Saved views persist when =savehist-mode= is enabled.
+
+The hierarchy retains dimmed ancestors of matching notes.  The =b= prefix
+remains an alias for =v=; =C-c C-c= clones hierarchy views, including folds
+and narrowing.  Metadata and Git caches are copied independently on clone.
+
 * Features
 :PROPERTIES:
 :CUSTOM_ID: features

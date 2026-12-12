@@ -2,7 +2,7 @@
 
 ;; Author: tycho <garen@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (denote "3.0") (denote-sequence "0.3") (denote-review "1.0") (transient "0.4") (annotated-completing-read "0.1") (gen "0.1"))
+;; Package-Requires: ((emacs "29.1") (denote "3.0") (denote-sequence "0.3") (denote-review "1.0") (transient "0.4") (annotated-completing-read "0.1") (dashux "0.1") (gen "0.1"))
 ;; URL: https://github.com/tychoish/denote-dash
 
 ;;; Commentary:
@@ -24,12 +24,15 @@
 (require 'seq)
 (require 'map)
 (require 'outline)
+(require 'org)
+(require 'org-element)
 (require 'savehist)
 
 (require 'denote)
 (require 'denote-sequence)
 (require 'denote-review)
 (require 'annotated-completing-read)
+(require 'dashux)
 (require 'gen)
 
 ;;; Declarations
@@ -255,7 +258,7 @@ when using `sprite-fleet', specifies the number of worker sprites."
 (defvar-local denote-dash--current-filter nil
   "Active filter expression, or nil to show all notes.")
 
-(defvar-local denote-dash--filter-history nil
+(defvar denote-dash--filter-history nil
   "Minibuffer history for denote-dash filter expressions.")
 
 (defvar-local denote-dash--grep-filter-history nil
@@ -326,8 +329,30 @@ Persisted across sessions via `savehist-mode'.")
 
 ;;; Module-level cache
 
-(defvar denote-dash--git-cache nil
+(defvar-local denote-dash--git-cache nil
   "Hash table of relative-path → git-status-char, invalidated on refresh.")
+
+(defvar-local denote-dash--entry-cache nil
+  "File to (MTIME . METADATA) cache for dashboard and hierarchy views.")
+
+(defvar-local denote-dash--view-files nil
+  "Cached scoped file pool for dashboard filtering.")
+
+(defvar-local denote-dash--view-initialized nil
+  "Non-nil once this buffer's file pool has been collected.")
+
+(defvar-local denote-dash--legacy-view-signature nil
+  "Last synchronized values of the legacy view controls.")
+
+(defvar-local denote-dash--hierarchy-scope nil
+  "Prefix and depth of this hierarchy buffer.")
+(put 'denote-dash--hierarchy-scope 'permanent-local t)
+
+(defvar-local denote-dash--hierarchy-direct-files nil
+  "Files directly matching the hierarchy's filters.")
+
+(defvar-local denote-dash--hierarchy-context-files nil
+  "Ancestor files retained only to preserve outline structure.")
 
 ;;; Sequence utilities
 
@@ -456,8 +481,10 @@ or (or ...), (and ...), (not ...) compound forms."
   "Return non-nil if FILE has no reviewdate or its reviewdate is stale.
 Staleness is controlled by `denote-dash-review-interval-days'."
   (let* ((denote-file-type (denote-filetype-heuristics file))
-         (reviewdate (denote-review-check-date-of-file
-                      file (denote-review-search-regexp-for-filetype))))
+         (reviewdate (if dashux-mode
+                         (plist-get (denote-dash--view-metadata file) :reviewdate)
+                       (denote-review-check-date-of-file
+                        file (denote-review-search-regexp-for-filetype)))))
     (or (null reviewdate)
         (time-less-p (days-to-time denote-dash-review-interval-days)
                      (time-since (date-to-time reviewdate))))))
@@ -509,10 +536,12 @@ ALL-SEQ-IDS is the precomputed list of all sequence IDs in the collection."
 Reads the whole file into a temporary buffer; only called while
 `denote-dash--grep-filter' is set, i.e. on an explicit refresh with a
 content filter active, not on every keystroke."
-  (with-temp-buffer
+  (if dashux-mode
+      (string-match-p regexp (or (plist-get (denote-dash--view-metadata file) :content) ""))
+    (with-temp-buffer
     (insert-file-contents file)
     (goto-char (point-min))
-    (re-search-forward regexp nil t)))
+    (re-search-forward regexp nil t))))
 
 (defun denote-dash--file-visible-p (file all-seq-ids)
   "Return non-nil if FILE should appear given current filter and fold state.
@@ -536,7 +565,9 @@ state against FILE and ALL-SEQ-IDS."
 (defun denote-dash--entry-title (file)
   "Return the title for FILE based on `denote-dash-title-source'."
   (if (eq denote-dash-title-source 'front-matter)
-      (denote-retrieve-title-or-filename file (denote-filetype-heuristics file))
+      (if dashux-mode
+          (plist-get (denote-dash--view-metadata file) :title)
+        (denote-retrieve-title-or-filename file (denote-filetype-heuristics file)))
     (or (denote-retrieve-filename-title file) (file-name-base file))))
 
 (defun denote-dash--entry-column-value (file col seq-id)
@@ -544,22 +575,29 @@ state against FILE and ALL-SEQ-IDS."
   (pcase col
     ('fold        (denote-dash--fold-indicator seq-id))
     ('sequence    (or seq-id ""))
-    ('todo        (or (denote-dash--note-todo-status
+    ('todo        (or (if dashux-mode
+                         (plist-get (denote-dash--view-metadata file) :todo)
+                       (denote-dash--note-todo-status
                        file (when (listp denote-dash--todo-filter)
-                              denote-dash--todo-filter))
+                              denote-dash--todo-filter)))
                       ""))
     ('filename    (file-name-nondirectory file))
     ('title       (denote-dash--entry-title file))
     ('keywords    (string-join (denote-extract-keywords-from-path file) " "))
     ('modified    (format-time-string "%Y-%m-%d"
-                                      (file-attribute-modification-time (file-attributes file))))
+                                      (if dashux-mode
+                                          (car (map-elt denote-dash--entry-cache file))
+                                        (file-attribute-modification-time (file-attributes file)))))
     ('id          (denote-dash--format-id (denote-retrieve-filename-identifier file)))
     ('directory   (file-relative-name (file-name-directory file) (denote-dash--denote-root)))
     ('git         (or (denote-dash--git-status-char file) " "))
     ('review      (funcall denote-dash-review-indicator-function
                            (denote-dash--review-pending-p file)))
-    ('reviewdate  (or (denote-review-check-date-of-file
+    ('reviewdate  (or (if dashux-mode
+                         (plist-get (denote-dash--view-metadata file) :reviewdate)
+                       (denote-review-check-date-of-file
                        file (denote-review-search-regexp-for-filetype))
+                       )
                       ""))
     (_            "")))
 
@@ -572,11 +610,17 @@ state against FILE and ALL-SEQ-IDS."
 
 (defun denote-dash--compute-entries ()
   "Return the full list of `tabulated-list-mode' entries for the current state."
-  (let* ((files (denote-directory-files))
+  (let* ((files (if dashux-mode (denote-dash--view-items) (denote-directory-files)))
          (all-seq-ids (seq-keep #'denote-retrieve-filename-signature files)))
-    (seq-map #'denote-dash--file-entry
-             (seq-filter (lambda (f) (denote-dash--file-visible-p f all-seq-ids))
-                         files))))
+    (thread-last (if dashux-mode
+                     (dashux-filter-items (dashux-backend-for-mode) dashux--current files)
+                   files)
+      (seq-filter (lambda (file)
+                    (if dashux-mode
+                        (denote-dash--fold-visible-p
+                         (denote-retrieve-filename-signature file) all-seq-ids)
+                      (denote-dash--file-visible-p file all-seq-ids))))
+      (seq-map #'denote-dash--file-entry))))
 
 ;;; Column format
 
@@ -662,6 +706,9 @@ in both ascending and descending order."
 (defun denote-dash-refresh ()
   "Rebuild and redisplay the *denote-dash* buffer."
   (interactive)
+  (when dashux-mode
+    (denote-dash--view-refresh-files)
+    (denote-dash--view-import-legacy))
   (when (member 'git denote-dash--visible-columns)
     (setq denote-dash--git-cache (denote-dash--build-git-cache)))
   (setq tabulated-list-entries (denote-dash--compute-entries))
@@ -719,15 +766,14 @@ in both ascending and descending order."
 (keymap-set denote-dash-mode-map "h" #'denote-tree-fix-sequence-frontmatter)
 (keymap-set denote-dash-mode-map "y" #'denote-tree-fix-all-sequence-frontmatter)
 (keymap-set denote-dash-mode-map "C-c C-r" #'denote-tree-repack-children)
-(keymap-set denote-dash-mode-map "v" #'denote-dash-schedule-review-at-point)
+(keymap-set denote-dash-mode-map "v" (cons "views" dashux-map))
 (keymap-set denote-dash-mode-map "x" #'denote-dash-capture-open-items)
 (keymap-set denote-dash-mode-map "T" #'denote-dash-toggle-todo-filter)
 (keymap-set denote-dash-mode-map "A" #'denote-dash-create-agenda-items)
-(keymap-set denote-dash-mode-map "?" #'denote-dash-dispatch)
 (keymap-set denote-dash-mode-map "q" #'quit-window)
 (keymap-set denote-dash-mode-map "N" #'denote)
 (keymap-set denote-dash-mode-map "w" denote-dash-narrow-map)
-(keymap-set denote-dash-mode-map "b" (cons "bookmark" denote-dash-bookmark-map))
+(keymap-set denote-dash-mode-map "b" (cons "views" dashux-map))
 
 
 (define-derived-mode denote-dash-mode tabulated-list-mode "ddash"
@@ -743,7 +789,11 @@ in both ascending and descending order."
     (setq-local denote-dash--visible-columns
                 (seq-filter (lambda (c) (member c cols)) denote-dash-column-order)))
   (denote-dash--setup-columns)
-  (setq-local revert-buffer-function (lambda (&rest _) (denote-dash-refresh))))
+  (setq-local revert-buffer-function (lambda (&rest _) (denote-dash-refresh)))
+  (setq denote-dash--entry-cache (make-hash-table :test #'equal))
+  (denote-dash--migrate-views)
+  (dashux-mode 1)
+  (setq denote-dash--legacy-view-signature (denote-dash--view-legacy-values)))
 
 ;;; Entry point
 
@@ -772,7 +822,8 @@ in both ascending and descending order."
                 (seq-filter (lambda (c) (member c '(sequence todo filename title keywords)))
                             denote-dash-column-order))
     (setq tabulated-list-sort-key '("Filename" . nil))
-    (denote-dash-refresh)))
+    (denote-dash-refresh)
+    (denote-dash--view-establish-base "active TODOs")))
 
 ;;; Buffer management
 
@@ -940,15 +991,35 @@ Respects `denote-dash-hierarchy--show-tags'
 
 (defun denote-dash--advice-hierarchy-insert (orig-fn file)
   "Conditionally insert FILE in hierarchy if it matches tag filter."
-  (when (denote-dash--hierarchy-file-matches-filter-p file)
-    (funcall orig-fn file)))
+  (cond
+   ((and dashux-mode (derived-mode-p 'denote-sequence-hierarchy-mode))
+    (when (or (member file denote-dash--hierarchy-direct-files)
+              (member file denote-dash--hierarchy-context-files))
+      (let* ((sequence (denote-retrieve-filename-signature file))
+             (depth (denote-sequence-depth sequence))
+             (metadata (denote-dash--view-metadata file))
+             (entry (denote-sequence--format-hierarchy-entry
+                     (make-string (* (1- depth) denote-sequence-hierarchy-indentation) ?\s)
+                     sequence (plist-get metadata :title)
+                     (string-join (plist-get metadata :keywords) "_")))
+             (start (point)))
+        (insert (propertize entry 'denote-sequence-hierarchy-level depth
+                            'denote-sequence-hierarchy-file file) "\n")
+        (when (member file denote-dash--hierarchy-context-files)
+          (add-face-text-property start (point) 'shadow t)))))
+   ((denote-dash--hierarchy-file-matches-filter-p file) (funcall orig-fn file))))
 
 (defun denote-dash--hierarchy-setup-filters ()
   "Initialize hierarchy buffer local variables for filtering and tag display."
   (when (eq denote-dash-hierarchy--show-tags :unset)
     (setq-local denote-dash-hierarchy--show-tags denote-dash-hierarchy-show-tags))
   (unless (local-variable-p 'denote-dash-hierarchy--excluded-tags)
-    (setq-local denote-dash-hierarchy--excluded-tags (copy-sequence denote-dash-hierarchy-excluded-tags))))
+    (setq-local denote-dash-hierarchy--excluded-tags (copy-sequence denote-dash-hierarchy-excluded-tags)))
+  (unless denote-dash--entry-cache
+    (setq denote-dash--entry-cache (make-hash-table :test #'equal)))
+  (dashux-mode 1)
+  (when denote-dash--hierarchy-scope
+    (denote-dash--hierarchy-view-render dashux--current)))
 
 (add-hook 'denote-sequence-hierarchy-mode-hook #'denote-dash--hierarchy-setup-filters)
 
@@ -971,9 +1042,11 @@ TAG can be a tag string or a filter expression."
    (list
     (let ((all-tags (denote-dash--all-keywords)))
       (completing-read "Filter hierarchy by tag: " all-tags nil t))))
-  (setq denote-dash-hierarchy--tag-filter tag)
-  (revert-buffer)
-  (message "Filtered hierarchy by: %s" tag))
+  (if dashux-mode
+      (dashux-add-clause (list (if (stringp tag) 'tag 'expression) '+ tag))
+    (setq denote-dash-hierarchy--tag-filter tag)
+    (revert-buffer)
+    (message "Filtered hierarchy by: %s" tag)))
 
 ;;;###autoload
 (defun denote-dash-hierarchy-exclude-tag (tag)
@@ -982,19 +1055,23 @@ TAG can be a tag string or a filter expression."
    (list
     (let ((all-tags (denote-dash--all-keywords)))
       (completing-read "Exclude tag from hierarchy: " all-tags nil t))))
-  (let ((current (or denote-dash-hierarchy--excluded-tags denote-dash-hierarchy-excluded-tags)))
+  (if dashux-mode
+      (dashux-add-clause (list 'tag '- tag))
+    (let ((current (or denote-dash-hierarchy--excluded-tags denote-dash-hierarchy-excluded-tags)))
     (setq denote-dash-hierarchy--excluded-tags (cons tag current)))
   (revert-buffer)
-  (message "Excluded tag '%s' from hierarchy" tag))
+  (message "Excluded tag '%s' from hierarchy" tag)))
 
 ;;;###autoload
 (defun denote-dash-hierarchy-clear-filter ()
   "Clear active tag filters in the current sequence hierarchy buffer."
   (interactive)
-  (setq denote-dash-hierarchy--tag-filter nil)
+  (if dashux-mode
+      (dashux-reset-to-base)
+    (setq denote-dash-hierarchy--tag-filter nil)
   (setq denote-dash-hierarchy--excluded-tags nil)
   (revert-buffer)
-  (message "Cleared hierarchy tag filters"))
+  (message "Cleared hierarchy tag filters")))
 
 
 ;;; Sequence hierarchy origin tracking
@@ -1070,6 +1147,8 @@ after the raw arguments."
         (inhibit-read-only t))
     (with-current-buffer buffer
       (erase-buffer)
+      (setq-local denote-dash--hierarchy-scope
+                  (list :directory (denote-dash--denote-root) :prefix prefix :depth depth))
       (setq-local revert-buffer-function
                   (lambda (_ignore-auto _no-confirm)
                     (denote-sequence-view-hierarchy prefix depth))))
@@ -1090,9 +1169,11 @@ series they show; everything else is the plain \"*denote-dash*\"."
 
 (defun denote-dash--sync-buffer-name ()
   "Rename the current `denote-dash-mode' buffer to match what it shows."
-  (let ((name (denote-dash--buffer-name)))
+  (if dashux-mode
+      (dashux--sync-buffer-name)
+    (let ((name (denote-dash--buffer-name)))
     (unless (equal name (buffer-name))
-      (rename-buffer name :unique))))
+      (rename-buffer name :unique)))))
 
 ;;; Open a dash for a series
 
@@ -1166,7 +1247,8 @@ point.  The buffer is named for the series and reused when it exists."
     (unless (derived-mode-p 'denote-dash-mode)
       (denote-dash-mode))
     (setq denote-dash--narrowed-sequences (list seq))
-    (denote-dash-refresh)))
+    (denote-dash-refresh)
+    (denote-dash--view-establish-base (denote-dash--series-label seq))))
 
 ;;; Marking and nesting
 
@@ -1701,6 +1783,14 @@ Counts are computed once from `denote-directory-files' and exposed via
         (complete-with-action action candidates str pred)))))
 
 (defun denote-dash-filter (&optional arg)
+  "Choose a composable filter; with ARG, enter a legacy Lisp expression."
+  (interactive "P")
+  (cond
+   (arg (call-interactively #'denote-dash-filter-expression))
+   (dashux-mode (dashux-filter))
+   (t (denote-dash--legacy-filter))))
+
+(defun denote-dash--legacy-filter (&optional arg)
   "Filter notes by multi-tag selection with `+' and `-' prefixes.
 Prompts for one or more tags or tag specs (e.g. \"+tag\", \"-tag\").
 Filters are evaluated left-to-right.  If the first spec starts with
@@ -1729,8 +1819,10 @@ With prefix ARG, prompt for a raw filter expression instead."
 (defun denote-dash-clear-filter ()
   "Remove the current filter and show all notes."
   (interactive)
-  (setq denote-dash--current-filter nil)
-  (denote-dash-refresh))
+  (if dashux-mode
+      (dashux-reset-to-base)
+    (setq denote-dash--current-filter nil)
+    (denote-dash-refresh)))
 
 (defun denote-dash-filter-expression ()
   "Set the filter from a raw Lisp expression entered in the minibuffer."
@@ -1964,7 +2056,8 @@ this only adds a discoverable `/' in front of them."
   (setq-local denote-dash--todo-filter
               (ignore-errors (copy-sequence (denote-dash-view-todo-filter view))))
   (setq-local denote-dash--last-bookmark-name (denote-dash-view-name view))
-  (denote-dash-refresh))
+  (denote-dash-refresh)
+  (when dashux-mode (denote-dash--view-establish-base (denote-dash-view-name view))))
 
 (defun denote-dash-bookmark-save (&optional name)
   "Save current filter, narrow, column, and sort state as a named view.
@@ -2047,6 +2140,18 @@ own buffer independently."
 
 ;;;###autoload
 (defun denote-dash-clone-view (&optional name)
+  "Clone the current cached view, optionally establishing NAME as its base."
+  (interactive)
+  (if dashux-mode
+      (progn
+        (denote-dash--view-import-legacy)
+        (let ((buffer (dashux-clone)))
+          (when name
+            (with-current-buffer buffer (denote-dash--view-establish-base name)))
+          buffer))
+    (denote-dash--legacy-clone-view name)))
+
+(defun denote-dash--legacy-clone-view (&optional name)
   "Clone the current view into a new independent buffer named NAME.
 The clone is not saved as a bookmark.  It can be saved separately with
 `denote-dash-bookmark-save'."
@@ -2069,6 +2174,8 @@ The clone is not saved as a bookmark.  It can be saved separately with
          (buffer (generate-new-buffer (denote-dash--view-buffer-name name))))
     (with-current-buffer buffer
       (denote-dash-mode)
+      (dashux-mode -1)
+      (rename-buffer (denote-dash--view-buffer-name name) t)
       (seq-do (lambda (entry) (set (make-local-variable (car entry)) (cdr entry)))
               state)
       (setq-local denote-dash--clone-buffer-name (buffer-name))
@@ -3244,6 +3351,429 @@ FILE is the loaded file path provided by `after-load-functions'."
 (add-hook 'denote-tree-after-reseq-functions #'denote-dash-refresh-all-buffers)
 (add-hook 'denote-tree-after-swap-functions #'denote-dash-refresh-all-buffers)
 (add-hook 'denote-tree-after-lint-fix-functions #'denote-dash-refresh-all-buffers)
+
+(defun denote-dash--view-metadata (file &optional refresh)
+  "Return cached metadata for FILE; check its mtime when REFRESH is non-nil."
+  (unless denote-dash--entry-cache
+    (setq denote-dash--entry-cache (make-hash-table :test #'equal)))
+  (let* ((cached (map-elt denote-dash--entry-cache file))
+         (mtime (when (or refresh (null cached))
+                  (file-attribute-modification-time (file-attributes file)))))
+    (if (and cached (or (not refresh) (equal mtime (car cached))))
+        (cdr cached)
+      (let* ((readable (file-readable-p file))
+             (content (if readable
+                          (with-temp-buffer (insert-file-contents file) (buffer-string))
+                        ""))
+             (todos (when (string-suffix-p ".org" file)
+                      (with-temp-buffer
+                        (insert content)
+                        (let ((org-todo-keywords
+                               (list (append '(sequence)
+                                             (denote-dash--active-todo-keywords)
+                                             '("|" "DONE")))))
+                          (delay-mode-hooks (org-mode)))
+                        (thread-last
+                            (org-element-map (org-element-parse-buffer 'headline) 'headline
+                              (lambda (headline) (org-element-property :todo-keyword headline)))
+                          (seq-filter (lambda (keyword)
+                                        (member keyword (denote-dash--active-todo-keywords))))
+                          seq-uniq))))
+             (metadata
+              (list :title (if readable
+                               (denote-retrieve-title-or-filename file (denote-filetype-heuristics file))
+                             (denote-retrieve-filename-title file))
+                    :keywords (denote-extract-keywords-from-path file)
+                    :todo (car todos) :todos todos :content content
+                    :reviewdate (when readable
+                                  (let ((denote-file-type (denote-filetype-heuristics file)))
+                                    (denote-review-check-date-of-file
+                                     file (denote-review-search-regexp-for-filetype)))))))
+        (setf (map-elt denote-dash--entry-cache file) (cons mtime metadata))
+        metadata))))
+
+(defun denote-dash--view-scoped-files ()
+  "Collect the file universe for this view's current scope."
+  (if (derived-mode-p 'denote-sequence-hierarchy-mode)
+      (let* ((scope (and dashux--current (dashux-state-scope dashux--current)))
+             (prefix (plist-get scope :prefix))
+             (depth (plist-get scope :depth))
+             (files (if (and prefix (not (string-empty-p prefix)))
+                        (denote-sequence-get-all-files-with-prefix prefix)
+                      (denote-sequence-get-all-files))))
+        (if depth
+            (denote-sequence-get-all-files-with-max-depth depth files)
+          files))
+    (denote-directory-files)))
+
+(defun denote-dash--view-items ()
+  "Return the cached scoped file pool, initializing it once if necessary."
+  (unless denote-dash--view-initialized
+    (setq denote-dash--view-files (denote-dash--view-scoped-files))
+    (seq-do #'denote-dash--view-metadata denote-dash--view-files)
+    (setq denote-dash--view-initialized t))
+  denote-dash--view-files)
+
+(defun denote-dash--view-refresh-files ()
+  "Discover files and refresh metadata for visible, new, or Git-dirty notes."
+  (let ((visible (if (derived-mode-p 'denote-dash-mode)
+                     (seq-map #'car tabulated-list-entries)
+                   denote-dash--view-files)))
+    (setq denote-dash--view-files (denote-dash--view-scoped-files))
+    (seq-do (lambda (file)
+              (denote-dash--view-metadata
+               file (or (member file visible)
+                        (let ((status (denote-dash--git-status-char file)))
+                          (and status (not (equal status " ")))))))
+            denote-dash--view-files)
+    (when denote-dash--entry-cache
+      (seq-do (lambda (file)
+                (unless (member file denote-dash--view-files)
+                  (map-delete denote-dash--entry-cache file)))
+              (map-keys denote-dash--entry-cache)))
+    (setq denote-dash--view-initialized t)))
+
+(defun denote-dash--view-clauses (filter sequences directory grep todo non-sequence)
+  "Convert legacy FILTER, SEQUENCES, DIRECTORY, GREP, TODO, NON-SEQUENCE state."
+  (append
+   (when filter (list (list 'expression '+ filter)))
+   (seq-map (lambda (sequence) (list 'seq '+ sequence)) sequences)
+   (when directory (list (list 'dir '+ directory)))
+   (when grep (list (list 'grep '+ grep)))
+   (when todo (seq-map (lambda (keyword) (list 'todo '+ keyword))
+                       (if (listp todo) todo (list 'any))))
+   (unless non-sequence '((non-seq - true)))))
+
+(defun denote-dash--view-extra ()
+  "Capture printable columns, sorting, folds, and legacy expression state."
+  (list :columns denote-dash--visible-columns :widths denote-dash--column-widths
+        :sort tabulated-list-sort-key :folds (when denote-dash--fold-state (map-pairs denote-dash--fold-state))
+        :global-depth denote-dash--global-cycle-depth :legacy-filter-expr denote-dash--current-filter))
+
+(defconst denote-dash--view-legacy-variables
+  '(denote-dash--current-filter denote-dash--narrowed-sequences
+    denote-dash--active-directory denote-dash--grep-filter denote-dash--todo-filter
+    denote-dash--show-non-sequence)
+  "Legacy controls mirrored by clauses in modern note views.")
+
+(defun denote-dash--view-establish-base (name)
+  "Establish the current view as a named base NAME without persisting it."
+  (when dashux-mode
+    (setq dashux--current (dashux--snapshot))
+    (setf (dashux-state-name dashux--current) name)
+    (setq dashux--base (dashux-copy-state dashux--current))
+    (dashux--sync-buffer-name))
+  (current-buffer))
+
+(defun denote-dash--view-legacy-values ()
+  "Capture independent values of legacy filter controls."
+  (seq-map (lambda (variable) (copy-tree (symbol-value variable)))
+            denote-dash--view-legacy-variables))
+
+(defun denote-dash--view-import-legacy ()
+  "Merge changed legacy controls into guarded state, preserving other clauses."
+  (let ((values (denote-dash--view-legacy-values))
+        (previous denote-dash--legacy-view-signature))
+    (when (and previous (not (equal values previous)))
+      (let ((next (dashux--snapshot))
+            (attributes '(expression seq dir grep todo non-seq)))
+        (seq-mapn
+         (lambda (attribute value old)
+           (unless (equal value old)
+             (setf (dashux-state-clauses next)
+                   (seq-remove (lambda (clause) (eq attribute (car clause)))
+                               (dashux-state-clauses next)))
+             (seq-do (lambda (clause)
+                       (when (eq attribute (car clause))
+                         (setq next (dashux-merge-clause next clause))))
+                     (apply #'denote-dash--view-clauses values))))
+         attributes values previous)
+        (condition-case failure
+            (dashux--commit-state next)
+          (error
+           (seq-mapn (lambda (variable value) (set variable value))
+                     denote-dash--view-legacy-variables previous)
+           (signal (car failure) (cdr failure))))))))
+
+(defun denote-dash--view-sync-legacy (state)
+  "Mirror STATE's clauses for legacy UI commands without losing clause state."
+  (let ((clauses (dashux-state-clauses state)))
+    (setq denote-dash--current-filter
+          (nth 2 (seq-find (lambda (clause) (eq (car clause) 'expression)) clauses)))
+    (setq denote-dash--narrowed-sequences
+          (thread-last clauses
+            (seq-filter (lambda (clause) (and (eq (car clause) 'seq) (eq (cadr clause) '+))))
+            (seq-map (lambda (clause) (nth 2 clause)))))
+    (setq denote-dash--active-directory
+          (nth 2 (seq-find (lambda (clause) (and (eq (car clause) 'dir) (eq (cadr clause) '+))) clauses)))
+    (setq denote-dash--grep-filter
+          (nth 2 (seq-find (lambda (clause) (and (eq (car clause) 'grep) (eq (cadr clause) '+))) clauses)))
+    (setq denote-dash--todo-filter
+          (thread-last clauses
+            (seq-filter (lambda (clause) (and (eq (car clause) 'todo) (eq (cadr clause) '+))))
+            (seq-map (lambda (clause) (nth 2 clause)))))
+    (when (memq 'any denote-dash--todo-filter) (setq denote-dash--todo-filter t))
+    (setq denote-dash--show-non-sequence (not (member '(non-seq - true) clauses))))
+  (setq denote-dash--legacy-view-signature (denote-dash--view-legacy-values)))
+
+(defun denote-dash--view-render (state)
+  "Render STATE from cached file metadata without rescanning the directory."
+  (denote-dash--view-sync-legacy state)
+  (let ((directory (plist-get (dashux-state-scope state) :directory)))
+    (when (and directory (not (equal directory (denote-dash--denote-root))))
+      (if (file-directory-p directory)
+          (progn
+            (setq-local denote-directory directory)
+            (setq denote-dash--view-initialized nil))
+        (message "Saved Denote directory is missing: %s" directory))))
+  (if (derived-mode-p 'denote-sequence-hierarchy-mode)
+      (denote-dash--hierarchy-view-render state)
+    (denote-dash--view-items)
+    (setq tabulated-list-entries (denote-dash--compute-entries))
+    (denote-dash--setup-columns)
+    (tabulated-list-print t)
+    (denote-dash--redraw-marks)))
+
+(defun denote-dash--view-attributes (&optional hierarchy)
+  "Return cached note attributes, including depth when HIERARCHY is non-nil."
+  (append
+   (seq-map
+    (lambda (name)
+      (let ((value-fn
+             (pcase name
+               ('tag (lambda (file) (plist-get (denote-dash--view-metadata file) :keywords)))
+               ('todo (lambda (file) (plist-get (denote-dash--view-metadata file) :todos)))
+               ('seq (lambda (file) (list (denote-retrieve-filename-signature file))))
+               ('dir (lambda (file) (list (file-name-directory file))))
+               ('depth (lambda (file) (list (denote-dash--sequence-depth
+                                             (denote-retrieve-filename-signature file)))))
+               ('non-seq (lambda (file) (list (if (denote-retrieve-filename-signature file) 'false 'true)))))))
+        (dashux-attribute-create
+         :name name :label (symbol-name name)
+         :cardinality (if (memq name '(tag todo)) 'multi 'single)
+         :values-fn (lambda (files)
+                      (thread-last files (seq-mapcat value-fn)
+                        (seq-filter #'identity) seq-uniq (seq-map #'list)))
+         :match-fn
+         (lambda (file value)
+           (pcase name
+             ('seq (let ((sequence (denote-retrieve-filename-signature file)))
+                     (or (equal sequence value) (denote-dash--sequence-descendant-p value sequence))))
+             ('dir (string-prefix-p (file-name-as-directory (expand-file-name value))
+                                    (expand-file-name file)))
+             ('todo (if (eq value 'any)
+                        (plist-get (denote-dash--view-metadata file) :todos)
+                      (member value (funcall value-fn file))))
+             (_ (member value (funcall value-fn file))))))))
+    (append '(tag seq dir todo non-seq) (when hierarchy '(depth))))
+   (list
+    (dashux-attribute-create
+     :name 'grep :label "content" :cardinality 'multi
+     :prompt-fn (lambda (_) (read-regexp "Note content regexp: "))
+     :match-fn #'denote-dash--file-grep-matches-p)
+    (dashux-attribute-create
+     :name 'expression :label "expression" :cardinality 'multi
+     :format-fn (lambda (_) "custom")
+     :match-fn (lambda (file expression)
+                 (denote-dash--matches-p
+                  (plist-get (denote-dash--view-metadata file) :keywords) expression))))))
+
+(defun denote-dash--migrate-views ()
+  "Migrate saved legacy note views without overwriting existing dashux records."
+  (seq-do
+   (lambda (view)
+     (unless (seq-some (lambda (record)
+                        (and (eq 'denote-dash (dashux-record-mode record))
+                             (equal (denote-dash-view-name view) (dashux-record-name record))))
+                      dashux-saved-views)
+       (push
+        (dashux-record-create
+         :name (denote-dash-view-name view) :mode 'denote-dash
+         :state
+         (dashux-state-create
+          :name (denote-dash-view-name view)
+          :scope (list :directory (denote-dash--denote-root))
+          :clauses (denote-dash--view-clauses
+                    (denote-dash-view-filter view) (denote-dash-view-narrowed-sequences view)
+                    (denote-dash-view-active-directory view) (denote-dash-view-grep-filter view)
+                    (denote-dash-view-todo-filter view) (denote-dash-view-show-non-sequence view))
+          :extra (list :columns (denote-dash-view-visible-columns view)
+                       :widths (denote-dash-view-column-widths view)
+                       :sort (cons (denote-dash-view-sort-column view) (denote-dash-view-sort-direction view))
+                       :legacy-filter-expr (denote-dash-view-filter view))))
+        dashux-saved-views)))
+   denote-dash-saved-views))
+
+(dashux-register-backend
+ (dashux-backend-create
+  :id 'denote-dash :mode 'denote-dash-mode
+  :format-buffer-name (lambda (tag) (if tag (format "*denote-dash: %s*" tag) "*denote-dash*"))
+  :items-fn #'denote-dash--view-items
+  :attributes (denote-dash--view-attributes)
+  :default-state-fn
+  (lambda ()
+    (dashux-state-create
+     :scope (list :directory (denote-dash--denote-root))
+     :clauses (denote-dash--view-clauses
+               denote-dash--current-filter denote-dash--narrowed-sequences
+               denote-dash--active-directory denote-dash--grep-filter
+               denote-dash--todo-filter denote-dash--show-non-sequence)
+     :extra (denote-dash--view-extra)))
+  :apply-fn #'denote-dash--view-render
+  :capture-extra-fn #'denote-dash--view-extra
+  :restore-extra-fn
+  (lambda (extra)
+    (when (plist-get extra :columns)
+      (setq denote-dash--visible-columns
+            (seq-filter (lambda (column) (memq column denote-dash-column-order))
+                        (plist-get extra :columns))))
+    (setq denote-dash--column-widths (plist-get extra :widths))
+    (setq tabulated-list-sort-key (plist-get extra :sort))
+    (setq denote-dash--global-cycle-depth (plist-get extra :global-depth))
+    (setq denote-dash--fold-state
+          (map-into (plist-get extra :folds) '(hash-table :test equal))))
+  :clone-fn
+  (lambda (source target _state)
+    (with-current-buffer target
+      (seq-do (lambda (variable)
+                (set (make-local-variable variable)
+                     (dashux-copy-cache (buffer-local-value variable source))))
+              '(denote-dash--entry-cache denote-dash--git-cache denote-dash--view-files
+                denote-dash--view-initialized denote-dash--marked-files denote-directory))))
+  :open-buffer-fn
+  (lambda (_state)
+    (let ((buffer (generate-new-buffer "*denote-dash*")))
+      (with-current-buffer buffer (denote-dash-mode))
+      buffer))))
+
+(defun denote-dash-hierarchy-refresh ()
+  "Refresh this hierarchy in place while preserving its view and outline state."
+  (interactive)
+  (denote-dash--view-refresh-files)
+  (denote-dash--view-render dashux--current)
+  (dashux--sync-buffer-name))
+
+(defun denote-dash--hierarchy-file-position (file)
+  "Find FILE's rendered heading without assuming path strings are identical."
+  (save-excursion
+    (goto-char (point-min))
+    (let (position)
+      (while (and (not position) (not (eobp)))
+        (when (equal file (get-text-property (point) 'denote-sequence-hierarchy-file))
+          (setq position (point)))
+        (forward-line 1))
+      position)))
+
+(defun denote-dash--hierarchy-view-render (state)
+  "Render directly matching files and their context ancestors for STATE."
+  (let* ((scope (dashux-state-scope state))
+         (changed (not (equal scope denote-dash--hierarchy-scope)))
+         (current-file (get-text-property (line-beginning-position) 'denote-sequence-hierarchy-file))
+         (narrow-root (when (buffer-narrowed-p)
+                        (get-text-property (point-min) 'denote-sequence-hierarchy-file)))
+         (folded (save-restriction
+                   (widen)
+                   (thread-last (overlays-in (point-min) (point-max))
+                     (seq-filter (lambda (overlay) (eq (overlay-get overlay 'invisible) 'outline)))
+                     (seq-map (lambda (overlay)
+                                (save-excursion
+                                  (goto-char (overlay-start overlay))
+                                  (get-text-property (line-beginning-position)
+                                                     'denote-sequence-hierarchy-file))))
+                     (seq-filter #'identity))))
+         (inhibit-read-only t))
+    (when changed (setq denote-dash--view-initialized nil))
+    (setq denote-dash--hierarchy-scope (copy-tree scope))
+    (denote-dash--view-items)
+    (setq denote-dash--hierarchy-direct-files
+          (dashux-filter-items (dashux-backend-for-mode) state denote-dash--view-files))
+    (setq denote-dash--hierarchy-context-files
+          (seq-filter
+           (lambda (file)
+             (and (not (member file denote-dash--hierarchy-direct-files))
+                  (let ((sequence (denote-retrieve-filename-signature file)))
+                    (seq-some (lambda (match)
+                                (denote-dash--sequence-descendant-p
+                                 sequence (denote-retrieve-filename-signature match)))
+                              denote-dash--hierarchy-direct-files))))
+           denote-dash--view-files))
+    (widen)
+    (erase-buffer)
+    (seq-do (lambda (file)
+              (denote-dash--advice-hierarchy-insert #'denote-sequence--hierarchy-insert file))
+            (denote-sequence-sort-files denote-dash--view-files))
+    (seq-do (lambda (file)
+              (when-let* ((position (denote-dash--hierarchy-file-position file)))
+                (goto-char position)
+                (outline-hide-subtree)))
+            folded)
+    (when-let* ((position (and narrow-root (denote-dash--hierarchy-file-position narrow-root))))
+      (goto-char position)
+      (let ((start (point)))
+        (outline-end-of-subtree)
+        (narrow-to-region start (point))))
+    (goto-char (or (and current-file (denote-dash--hierarchy-file-position current-file))
+                   (point-min)))))
+
+(dashux-register-backend
+ (dashux-backend-create
+  :id 'denote-hierarchy :mode 'denote-sequence-hierarchy-mode
+  :format-buffer-name (lambda (tag) (format "*denote-hierarchy: %s*" (or tag "all")))
+  :items-fn #'denote-dash--view-items
+  :attributes (denote-dash--view-attributes t)
+  :default-state-fn
+  (lambda ()
+    (dashux-state-create
+     :scope (or denote-dash--hierarchy-scope
+                (list :directory (denote-dash--denote-root)))
+     :clauses (append
+               (when denote-dash-hierarchy--tag-filter
+                 (list (list 'expression '+ denote-dash-hierarchy--tag-filter)))
+               (seq-map (lambda (tag) (list 'tag '- tag)) denote-dash-hierarchy--excluded-tags))))
+  :apply-fn #'denote-dash--view-render
+  :capture-extra-fn (lambda () (list :show-tags denote-dash-hierarchy--show-tags))
+  :restore-extra-fn (lambda (extra)
+                      (when (plist-member extra :show-tags)
+                        (setq denote-dash-hierarchy--show-tags (plist-get extra :show-tags))))
+  :scope-format-fn
+  (lambda (scope)
+    (let ((prefix (plist-get scope :prefix))
+          (depth (plist-get scope :depth)))
+      (when (or prefix depth)
+        (concat (or prefix "all") (when depth (format " depth:%d" depth))))))
+  :scope-prompt-fn
+  (lambda ()
+    (let ((prefix (read-string "Sequence prefix (empty for all): "))
+          (depth (read-number "Maximum depth (0 for all): " 0)))
+      (when (< depth 0) (user-error "Depth must be non-negative"))
+      (list :directory (denote-dash--denote-root)
+            :prefix (unless (string-empty-p prefix) prefix)
+            :depth (unless (= depth 0) depth))))
+  :clone-fn
+  (lambda (source target _state)
+    (with-current-buffer target
+      (seq-do (lambda (variable)
+                (set (make-local-variable variable)
+                     (dashux-copy-cache (buffer-local-value variable source))))
+              '(denote-dash--entry-cache denote-dash--git-cache denote-dash--view-files
+                denote-dash--view-initialized denote-dash--hierarchy-scope
+                denote-dash--marked-files denote-directory))
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (with-current-buffer source
+                  (save-restriction (widen) (buffer-substring (point-min) (point-max)))))))
+    (if (fboundp 'denote-tree-copy-hierarchy-overlays)
+        (denote-tree-copy-hierarchy-overlays source target)
+      (message "denote-tree overlay copying unavailable; cloned hierarchy is expanded")))
+  :open-buffer-fn
+  (lambda (state)
+    (let ((buffer (generate-new-buffer "*denote-hierarchy: new*")))
+      (with-current-buffer buffer
+        (let ((denote-sequence-hierarchy-mode-hook nil))
+          (denote-sequence-hierarchy-mode))
+        (setq denote-dash--hierarchy-scope (copy-tree (dashux-state-scope state)))
+        (dashux-mode 1))
+      buffer))))
 
 (provide 'denote-dash)
 ;;; denote-dash.el ends here

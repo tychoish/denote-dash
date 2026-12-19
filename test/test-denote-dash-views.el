@@ -125,5 +125,45 @@
         (should-not (dashux-state-clauses dashux--current))
         (should (= 3 (length tabulated-list-entries)))))))
 
+(ert-deftest denote-dash-views-prompts-sequences-without-materializing ()
+  (denote-dash-views--fixture
+    (with-temp-buffer
+      (denote-dash-mode)
+      (denote-dash-refresh)
+      (let ((table (dashux--candidate-table
+                    (dashux-backend-for-mode)
+                    dashux--current (denote-dash--view-items))))
+        (should (eq 'prompt (nth 2 (assoc "+seq:…" table))))
+        (should (eq 'prompt (nth 2 (assoc "-seq:…" table))))
+        (should-not (assoc "+seq:1" table))
+        (should-not (assoc "+seq:1a" table))
+        (should (equal "→ 2 / 3" (cadr (assoc "+tag:agent" table))))
+        (should (equal "→ 1 / 3" (cadr (assoc "+tag:plan" table)))))
+      (dashux-add-clause '(tag + "plan"))
+      (let ((original-insert (symbol-function 'insert-file-contents))
+            (original-acr (symbol-function 'annotated-completing-read))
+            (captured-seq-candidates nil)
+            (step 0))
+        (unwind-protect
+            (progn
+              (fset 'insert-file-contents
+                    (lambda (&rest _) (error "Unexpected file read")))
+              (fset 'annotated-completing-read
+                    (lambda (choices &rest _)
+                      (setq step (1+ step))
+                      (if (= step 1)
+                          (cddr (assoc "+seq:…" choices))
+                        (setq captured-seq-candidates choices)
+                        "1")))
+              (dashux-filter)
+              (should (equal "Parent" (cdr (assoc "1" captured-seq-candidates))))
+              (should (equal "Child" (cdr (assoc "1a" captured-seq-candidates))))
+              (should-not (assoc "2" captured-seq-candidates))
+              (should (equal '((tag + "plan") (seq + "1"))
+                             (dashux-state-clauses dashux--current)))
+              (should (equal (list child) (seq-map #'car tabulated-list-entries))))
+          (fset 'insert-file-contents original-insert)
+          (fset 'annotated-completing-read original-acr))))))
+
 (provide 'test-denote-dash-views)
 ;;; test-denote-dash-views.el ends here

@@ -3533,6 +3533,63 @@ FILE is the loaded file path provided by `after-load-functions'."
     (tabulated-list-print t)
     (denote-dash--redraw-marks)))
 
+(defun denote-dash--view-sequence-prompt (state)
+  "Prompt for a sequence signature from cached view notes matching STATE."
+  (let* ((all-files (denote-dash--view-items))
+         (backend (dashux-backend-for-mode))
+         (has-pos-seq (seq-some (lambda (clause)
+                                  (and (eq (car clause) 'seq)
+                                       (eq (cadr clause) '+)))
+                                (dashux-state-clauses state)))
+         (probe-state (if has-pos-seq
+                          (let ((copy (dashux-copy-state state)))
+                            (setf (dashux-state-clauses copy)
+                                  (seq-remove (lambda (clause)
+                                                (eq (car clause) 'seq))
+                                              (dashux-state-clauses copy)))
+                            copy)
+                        state))
+         (pool (or (dashux-filter-items backend probe-state all-files)
+                   all-files))
+         (titles (make-hash-table :test #'equal))
+         (seen (make-hash-table :test #'equal))
+         (seqs nil))
+    (seq-do
+     (lambda (file)
+       (when-let* ((seq (denote-retrieve-filename-signature file))
+                   ((not (string-empty-p seq)))
+                   ((not (map-elt titles seq)))
+                   (title (plist-get (denote-dash--view-metadata file) :title))
+                   ((not (string-blank-p title))))
+         (setf (map-elt titles seq) title)))
+     all-files)
+    (seq-do
+     (lambda (file)
+       (when-let* ((seq (denote-retrieve-filename-signature file))
+                   ((not (string-empty-p seq))))
+         (let ((prefixes (list seq))
+               (i (1- (length seq))))
+           (while (> i 0)
+             (unless (eq (denote-dash--char-digit-p (aref seq i))
+                         (denote-dash--char-digit-p (aref seq (1- i))))
+               (push (substring seq 0 i) prefixes))
+             (setq i (1- i)))
+           (seq-do
+            (lambda (prefix)
+              (unless (map-elt seen prefix)
+                (setf (map-elt seen prefix) t)
+                (push prefix seqs)))
+            prefixes))))
+     pool)
+    (unless seqs
+      (user-error "No sequences in current view"))
+    (annotated-completing-read
+     (thread-last (nreverse seqs)
+       (seq-map (lambda (seq) (cons seq (map-elt titles seq)))))
+     :prompt "Sequence: "
+     :require-match t
+     :or-nil t)))
+
 (defun denote-dash--view-attributes (&optional hierarchy)
   "Return cached note attributes, including depth when HIERARCHY is non-nil."
   (append
@@ -3542,7 +3599,6 @@ FILE is the loaded file path provided by `after-load-functions'."
              (pcase name
                ('tag (lambda (file) (plist-get (denote-dash--view-metadata file) :keywords)))
                ('todo (lambda (file) (plist-get (denote-dash--view-metadata file) :todos)))
-               ('seq (lambda (file) (list (denote-retrieve-filename-signature file))))
                ('dir (lambda (file) (list (file-name-directory file))))
                ('depth (lambda (file) (list (denote-dash--sequence-depth
                                              (denote-retrieve-filename-signature file)))))
@@ -3550,22 +3606,29 @@ FILE is the loaded file path provided by `after-load-functions'."
         (dashux-attribute-create
          :name name :label (symbol-name name)
          :cardinality (if (memq name '(tag todo)) 'multi 'single)
-         :values-fn (lambda (files)
-                      (thread-last files (seq-mapcat value-fn)
-                        (seq-filter #'identity) seq-uniq (seq-map #'list)))
+         :values-fn (when (eq name 'dir)
+                      (lambda (files)
+                        (thread-last files (seq-mapcat value-fn)
+                          (seq-filter #'identity) seq-uniq (seq-map #'list))))
+         :item-values-fn (unless (eq name 'dir) value-fn)
          :match-fn
          (lambda (file value)
            (pcase name
-             ('seq (let ((sequence (denote-retrieve-filename-signature file)))
-                     (or (equal sequence value) (denote-dash--sequence-descendant-p value sequence))))
              ('dir (string-prefix-p (file-name-as-directory (expand-file-name value))
                                     (expand-file-name file)))
              ('todo (if (eq value 'any)
                         (plist-get (denote-dash--view-metadata file) :todos)
                       (member value (funcall value-fn file))))
              (_ (member value (funcall value-fn file))))))))
-    (append '(tag seq dir todo non-seq) (when hierarchy '(depth))))
+    (append '(tag dir todo non-seq) (when hierarchy '(depth))))
    (list
+    (dashux-attribute-create
+     :name 'seq :label "seq" :cardinality 'single
+     :prompt-fn #'denote-dash--view-sequence-prompt
+     :match-fn (lambda (file value)
+                 (let ((sequence (denote-retrieve-filename-signature file)))
+                   (or (equal sequence value)
+                       (denote-dash--sequence-descendant-p value sequence)))))
     (dashux-attribute-create
      :name 'grep :label "content" :cardinality 'multi
      :prompt-fn (lambda (_) (read-regexp "Note content regexp: "))

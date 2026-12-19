@@ -866,6 +866,81 @@ exclusive major modes and can never be simultaneously reachable."
           (kill-buffer buf))
       (delete-directory dir t))))
 
+(ert-deftest denote-dash-test/rename-buffer-renames-argument-not-current ()
+  "An explicit BUFFER is renamed even when another buffer is current."
+  (let ((dir (make-temp-file "denote-dash-test-" t)))
+    (unwind-protect
+        (let* ((file (expand-file-name "20240101T120000==1a--hello-world.org" dir))
+               (other (generate-new-buffer "other"))
+               buf)
+          (with-temp-file file
+            (insert "#+title: Hello World\n#+identifier: 20240101T120000\n#+signature: 1a\n"))
+          (setq buf (find-file-noselect file))
+          (with-current-buffer other
+            (denote-dash-rename-buffer buf)
+            (should (equal (buffer-name) "other")))
+          (should (equal (buffer-name buf) "[d:1a] Hello World"))
+          (kill-buffer other)
+          (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/rename-existing-buffers-renames-open-notes ()
+  "Notes opened before the mode was enabled are renamed; others are untouched."
+  (let ((dir (make-temp-file "denote-dash-test-" t)))
+    (unwind-protect
+        (let* ((file (expand-file-name "20240101T120000==1a--hello-world.org" dir))
+               (plain (expand-file-name "notes.txt" dir))
+               (denote-rename-buffer-function #'denote-dash-rename-buffer)
+               note-buf plain-buf)
+          (with-temp-file file
+            (insert "#+title: Hello World\n#+identifier: 20240101T120000\n#+signature: 1a\n"))
+          (with-temp-file plain (insert "not a note\n"))
+          (setq note-buf (find-file-noselect file)
+                plain-buf (find-file-noselect plain))
+          (should (equal (buffer-name note-buf) "20240101T120000==1a--hello-world.org"))
+          (denote-dash-rename-existing-buffers)
+          (should (equal (buffer-name note-buf) "[d:1a] Hello World"))
+          (should (equal (buffer-name plain-buf) "notes.txt"))
+          (kill-buffer note-buf)
+          (kill-buffer plain-buf))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/rename-existing-buffers-sets-callback-context ()
+  "Configured renamers run in each file's buffer."
+  (let* ((directory (make-temp-file "denote-dash-test-" t))
+         (file (expand-file-name "20240101T120000--note.org" directory))
+         (denote-rename-buffer-function
+          (lambda (buffer)
+            (when (equal (buffer-file-name buffer) file)
+              (should (eq (current-buffer) buffer)))))
+         note-buffer)
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "#+title: Note\n"))
+          (setq note-buffer (find-file-noselect file))
+          (with-temp-buffer
+            (denote-dash-rename-existing-buffers)))
+      (when (buffer-live-p note-buffer) (kill-buffer note-buffer))
+      (delete-directory directory t))))
+
+(ert-deftest denote-dash-test/global-mode-renames-open-notes ()
+  "Enabling `denote-dash-global-mode' renames already-open Denote buffers."
+  (let ((dir (make-temp-file "denote-dash-test-" t))
+        (denote-dash-global-mode nil))
+    (unwind-protect
+        (let* ((file (expand-file-name "20240101T120000==1a--hello-world.org" dir))
+               buf)
+          (with-temp-file file
+            (insert "#+title: Hello World\n#+identifier: 20240101T120000\n#+signature: 1a\n"))
+          (setq buf (find-file-noselect file))
+          (unwind-protect
+              (progn
+                (denote-dash-global-mode 1)
+                (should (equal (buffer-name buf) "[d:1a] Hello World")))
+            (denote-dash-global-mode -1)
+            (kill-buffer buf)))
+      (delete-directory dir t))))
+
 (ert-deftest denote-dash-test/note-label-prefix ()
   "Note label in completion formats sequence as `[d:SEQ] TITLE` with lowercase d."
   (let ((dir (make-temp-file "denote-dash-test-" t)))

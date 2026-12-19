@@ -2580,18 +2580,33 @@ notes only, since sequence operations require one."
 ;;;###autoload
 (defun denote-dash-rename-buffer (&optional buffer)
   "Rename denote BUFFER to `[d:SEQ] TITLE' or just TITLE without sequence.
-Suitable as a value for `denote-rename-buffer-function'."
-  (when-let* ((file (buffer-file-name buffer))
-              ((denote-file-has-identifier-p file)))
-    (let* ((type  (denote-filetype-heuristics file))
-           (sig   (denote-retrieve-filename-signature file))
-           (title (or (denote-retrieve-title-or-filename file type)
-                      (denote-retrieve-filename-title file)
-                      (file-name-base file)))
-           (name  (if (and sig (not (string-empty-p sig)))
-                      (format "[d:%s] %s" sig title)
-                    title)))
-      (rename-buffer name :unique))))
+BUFFER defaults to the current buffer.  Suitable as a value for
+`denote-rename-buffer-function'."
+  (let ((buffer (or buffer (current-buffer))))
+    (when-let* ((file (buffer-file-name buffer))
+                ((denote-file-has-identifier-p file)))
+      (let* ((type  (denote-filetype-heuristics file))
+             (sig   (denote-retrieve-filename-signature file))
+             (title (or (denote-retrieve-title-or-filename file type)
+                        (denote-retrieve-filename-title file)
+                        (file-name-base file)))
+             (name  (if (and sig (not (string-empty-p sig)))
+                        (format "[d:%s] %s" sig title)
+                      title)))
+        (with-current-buffer buffer
+          (rename-buffer name :unique))))))
+
+(defun denote-dash-rename-existing-buffers ()
+  "Rename every open buffer that visits a Denote file.
+`denote-rename-buffer-mode' only renames buffers as files are visited, so
+notes opened before the mode was enabled, such as those restored from a
+desktop, keep their raw file names until this runs."
+  (let ((rename (or denote-rename-buffer-function #'denote-dash-rename-buffer)))
+    (seq-do (lambda (buffer)
+              (when (buffer-file-name buffer)
+                (with-current-buffer buffer
+                  (funcall rename buffer))))
+            (buffer-list))))
 
 (defconst denote-dash--link-description-terminator "\u200b"
   "Zero-width space that ends a link description whose text ends in `]'.
@@ -3328,6 +3343,7 @@ FILE is the loaded file path provided by `after-load-functions'."
         (denote-dash--register-savehist-variables)
         (denote-dash-global--apply-settings)
         (denote-dash-global--enable-advice)
+        (denote-dash-rename-existing-buffers)
         (denote-dash-global--enable-hierarchy-keys)
         (add-hook 'denote-sequence-hierarchy-mode-hook #'denote-dash-global--enable-hierarchy-keys)
         (add-hook 'after-load-functions #'denote-dash-global--on-consult-loaded)

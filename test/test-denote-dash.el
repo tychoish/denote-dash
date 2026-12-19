@@ -890,13 +890,37 @@ exclusive major modes and can never be simultaneously reachable."
             (insert "#+title: Seq Note\n#+identifier: 20240101T120000\n#+signature: 1a\n"))
           (with-temp-file plain-file
             (insert "#+title: Plain Note\n#+identifier: 20240101T130000\n"))
-          ;; With signature
-          (should (equal "Seq Note [1a]" (denote-dash-link-description-format seq-file)))
+          ;; With signature: a trailing zero-width space keeps the closing
+          ;; bracket of the signature from ending the Org link early.
+          (should (equal "Seq Note [1a]\u200b" (denote-dash-link-description-format seq-file)))
           ;; Without signature
           (should (equal "Plain Note" (denote-dash-link-description-format plain-file)))
           ;; Active region override
           (cl-letf (((symbol-function 'denote--get-active-region-content) (lambda () "custom anchor")))
             (should (equal "custom anchor" (denote-dash-link-description-format seq-file)))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/link-description-survives-org-link-parsing ()
+  "A link built from the description keeps the full `TITLE [SIG]' text."
+  (let ((dir (make-temp-file "denote-dash-test-" t)))
+    (unwind-protect
+        (let ((seq-file (expand-file-name "20240101T120000==1a--seq-note.org" dir)))
+          (with-temp-file seq-file
+            (insert "#+title: Seq Note\n#+identifier: 20240101T120000\n#+signature: 1a\n"))
+          (let ((link (format "[[denote:20240101T120000][%s]]"
+                              (denote-dash-link-description-format seq-file))))
+            (with-temp-buffer
+              (org-mode)
+              (insert link)
+              (goto-char (point-min))
+              (let ((element (org-element-context)))
+                (should (eq 'link (org-element-type element)))
+                (should (equal "denote:20240101T120000"
+                               (org-element-property :raw-link element)))
+                (should (equal "Seq Note [1a]\u200b"
+                               (buffer-substring-no-properties
+                                (org-element-property :contents-begin element)
+                                (org-element-property :contents-end element))))))))
       (delete-directory dir t))))
 
 (ert-deftest denote-dash-test/global-mode-toggles-prefix ()

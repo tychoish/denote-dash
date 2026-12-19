@@ -2593,11 +2593,17 @@ Suitable as a value for `denote-rename-buffer-function'."
                     title)))
       (rename-buffer name :unique))))
 
+(defconst denote-dash--link-description-terminator "\u200b"
+  "Zero-width space that ends a link description whose text ends in `]'.
+Org reads the first `]]' as the end of a link, so a description such as
+`Title [1a]' needs this trailing character to stay intact.")
+
 ;;;###autoload
 (defun denote-dash-link-description-format (file &optional file-type)
   "Format Denote link description for FILE with optional FILE-TYPE.
 Format as `<title> [<signature>]`.  Falls back to region text if active,
-or `<title>`, or `[<signature>]`.
+or `<title>`, or `[<signature>]`.  A description ending in the bracketed
+signature gets a trailing zero-width space so Org parses the whole text.
 Suitable as a value for `denote-link-description-format'."
   (let* ((type (or file-type (denote-filetype-heuristics file)))
          (signature (denote-retrieve-filename-signature file))
@@ -2607,10 +2613,11 @@ Suitable as a value for `denote-link-description-format'."
     (cond
      (region-text region-text)
      ((and signature title (not (string-empty-p signature)))
-      (format "%s [%s]" title signature))
+      (concat (format "%s [%s]" title signature)
+              denote-dash--link-description-terminator))
      (title (format "%s" title))
      ((and signature (not (string-empty-p signature)))
-      (format "[%s]" signature))
+      (concat (format "[%s]" signature) denote-dash--link-description-terminator))
      (t ""))))
 
 (defun denote-dash--advice-link-ol-get-heading-org-only (fn &rest args)

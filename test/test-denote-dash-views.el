@@ -125,6 +125,23 @@
         (should-not (dashux-state-clauses dashux--current))
         (should (= 3 (length tabulated-list-entries)))))))
 
+(ert-deftest denote-dash-views-legacy-dashux-value-candidates ()
+  "Dashux without per-item values still gets all enumerable attributes."
+  (denote-dash-views--fixture
+    (cl-letf (((symbol-function 'dashux-attribute-item-values-fn) nil))
+      (seq-do
+       (lambda (entry)
+         (let* ((attributes (denote-dash--view-attributes t))
+                (attribute (seq-find
+                            (lambda (candidate)
+                              (eq (dashux-attribute-name candidate) (car entry)))
+                            attributes))
+                (values (funcall (dashux-attribute-values-fn attribute)
+                                 (list parent child other))))
+           (should (member (list (cdr entry)) values))))
+       (list '(tag . "plan") '(todo . "TODO") '(depth . 1)
+             '(non-seq . false) (cons 'dir (file-name-as-directory directory)))))))
+
 (ert-deftest denote-dash-views-prompts-sequences-without-materializing ()
   (denote-dash-views--fixture
     (with-temp-buffer

@@ -3603,14 +3603,14 @@ FILE is the loaded file path provided by `after-load-functions'."
                ('depth (lambda (file) (list (denote-dash--sequence-depth
                                              (denote-retrieve-filename-signature file)))))
                ('non-seq (lambda (file) (list (if (denote-retrieve-filename-signature file) 'false 'true)))))))
-        (dashux-attribute-create
+        (apply #'dashux-attribute-create
          :name name :label (symbol-name name)
          :cardinality (if (memq name '(tag todo)) 'multi 'single)
-         :values-fn (when (eq name 'dir)
+         :values-fn (when (or (eq name 'dir)
+                             (not (fboundp 'dashux-attribute-item-values-fn)))
                       (lambda (files)
                         (thread-last files (seq-mapcat value-fn)
                           (seq-filter #'identity) seq-uniq (seq-map #'list))))
-         :item-values-fn (unless (eq name 'dir) value-fn)
          :match-fn
          (lambda (file value)
            (pcase name
@@ -3619,7 +3619,9 @@ FILE is the loaded file path provided by `after-load-functions'."
              ('todo (if (eq value 'any)
                         (plist-get (denote-dash--view-metadata file) :todos)
                       (member value (funcall value-fn file))))
-             (_ (member value (funcall value-fn file))))))))
+             (_ (member value (funcall value-fn file)))))
+         (when (fboundp 'dashux-attribute-item-values-fn)
+           (list :item-values-fn (unless (eq name 'dir) value-fn))))))
     (append '(tag dir todo non-seq) (when hierarchy '(depth))))
    (list
     (dashux-attribute-create

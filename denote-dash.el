@@ -93,6 +93,9 @@
 (declare-function org-up-heading-safe "org")
 (defvar org-heading-regexp)
 (defvar org-agenda-files)
+(defvar org-directory)
+(defvar orgx-capture-default-agent-plans-file)
+(declare-function orgx-capture-plan-file "orgx-capture" ())
 (defvar org-not-done-keywords)
 (defvar org-todo-keywords)
 ;;; Declarations for optional extensions
@@ -119,8 +122,8 @@
 
 (defcustom denote-dash-agenda-target-file nil
   "Default file where `denote-dash-create-agenda-items' inserts new agenda items.
-When nil, automatically resolved to `agentic.org' in `org-directory' or the
-first file in `org-agenda-files'."
+When nil, use Orgx's configured plan index when available, then
+`agentic.org' in `org-directory' or the first agenda file."
   :type '(choice (const :tag "Auto-detect" nil)
                  (file :tag "Agenda file"))
   :group 'denote-dash)
@@ -1507,6 +1510,11 @@ LEVEL is the outline heading depth (default 1)."
 (defun denote-dash--resolve-agenda-target-file ()
   "Determine the target agenda file for inserting new items."
   (or denote-dash-agenda-target-file
+      (when (fboundp 'orgx-capture-plan-file)
+        (orgx-capture-plan-file))
+      (when (and (bound-and-true-p orgx-capture-default-agent-plans-file)
+                 (bound-and-true-p org-directory))
+        (expand-file-name orgx-capture-default-agent-plans-file org-directory))
       (let* ((files (denote-dash--agenda-files))
              (agentic (seq-find (lambda (f) (string-equal (file-name-nondirectory f) "agentic.org")) files)))
         (or agentic

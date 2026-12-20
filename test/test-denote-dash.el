@@ -12,6 +12,8 @@
 (require 'denote-dash)
 (require 'denote-review)
 
+(defvar orgx-capture-default-agent-plans-file nil)
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; denote-dash--char-digit-p
 
@@ -1303,6 +1305,17 @@ exclusive major modes and can never be simultaneously reachable."
           (should-not (denote-dash--note-todo-status f-clean)))
       (delete-directory dir t))))
 
+(ert-deftest denote-dash-test/agenda-target-follows-plan-mapping ()
+  "Standing links follow Orgx's plan mapping unless explicitly overridden."
+  (let ((org-directory "/tmp/notes")
+        (orgx-capture-default-agent-plans-file "custom-plans.org")
+        (denote-dash-agenda-target-file nil))
+    (should (equal (denote-dash--resolve-agenda-target-file)
+                   "/tmp/notes/custom-plans.org"))
+    (let ((denote-dash-agenda-target-file "/tmp/override.org"))
+      (should (equal (denote-dash--resolve-agenda-target-file)
+                     "/tmp/override.org")))))
+
 (ert-deftest denote-dash-test/agenda-has-link-validation ()
   "Validates whether an agenda file already links to a denote note ID."
   (let* ((dir (make-temp-file "denote-dash-test" t))
@@ -1314,6 +1327,16 @@ exclusive major modes and can never be simultaneously reachable."
           (should (denote-dash--agenda-has-link-p "20261114T065209" (list agenda-f)))
           (should-not (denote-dash--agenda-has-link-p "20261114T999999" (list agenda-f))))
       (delete-directory dir t))))
+
+(ert-deftest denote-dash-test/agenda-target-follows-template-override ()
+  "The resolved capture role takes precedence over its default filename."
+  (let ((org-directory "/tmp/notes")
+        (orgx-capture-default-agent-plans-file "default.org")
+        (denote-dash-agenda-target-file nil))
+    (cl-letf (((symbol-function 'orgx-capture-plan-file)
+               (lambda () "/tmp/template-override.org")))
+      (should (equal (denote-dash--resolve-agenda-target-file)
+                     "/tmp/template-override.org")))))
 
 (ert-deftest denote-dash-test/format-agenda-item ()
   "Headings consist only of status and the denote orglink."

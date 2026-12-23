@@ -514,13 +514,14 @@ ALL-SEQ-IDS is the precomputed list of all sequence IDs in the collection."
                    all-seq-ids))))))
 
 (defun denote-dash--fold-indicator (seq-id)
-  "Return a one-character fold state indicator for SEQ-ID."
+  "Return a bold one-character fold state indicator for SEQ-ID."
   (if (null seq-id)
       " "
-    (pcase (map-elt denote-dash--fold-state seq-id 'subtree)
-      ('folded   "▶")
-      ('children "▼")
-      (_         " "))))
+    (let ((face (if (facep 'dashux-fold-indicator) 'dashux-fold-indicator 'bold)))
+      (pcase (map-elt denote-dash--fold-state seq-id 'subtree)
+        ('folded   (propertize "▸" 'face face))
+        ('children (propertize "▾" 'face face))
+        (_         " ")))))
 
 ;;; ID formatting
 
